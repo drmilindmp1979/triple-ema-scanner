@@ -156,87 +156,116 @@ def format_telegram_messages(
     nifty_regime: dict[str, Any] | None = None,
     etf_prices: dict[str, float | None] | None = None,
 ) -> list[str]:
+    short_uni = (
+        universe_label.replace(" (Combined)", "")
+        .replace("NIFTY 50 + NIFTY NEXT 50", "NIFTY 50 + NEXT 50")
+    )
+    idle_default = "MID150BEES" if "MIDCAP" in universe_label.upper() else "NIFTYBEES"
     regime_txt = (
-        f"NIFTY 50: {nifty_regime.get('close', 'NA')} ({nifty_regime.get('regime', 'NEUTRAL')}, 14W RSI {nifty_regime.get('rsi_14', 'NA')})"
+        f"📊 NIFTY 50: <b>{nifty_regime.get('close', 'NA')}</b> ({nifty_regime.get('regime', 'NEUTRAL')} · RSI {nifty_regime.get('rsi_14', 'NA')})"
         if nifty_regime
         else ""
     )
-    header = f"<b>Triple Weekly EMA Alert — {html.escape(universe_label)}</b>\n"
+    header = f"🎯 <b>{html.escape(short_uni)} · SNIPER DESK</b>\n"
     if regime_txt:
-        header += f"<i>{html.escape(regime_txt)}</i>\n"
-    header += f"Matched: {len(alerts)} (Sorted Highest Conviction First)\n\n"
+        header += f"{regime_txt}\n"
 
     if not alerts:
-        return [header + "No setups matched — keep 100% idle cash in ETF."]
+        return [
+            header
+            + f"\n✅ <b>0 Setups Today</b>\n"
+            + f"Keep 100% idle cash parked in <b>{idle_default}</b>."
+        ]
 
     price_cache: dict[str, float | None] = dict(etf_prices or {})
+    prepared: list[tuple[dict[str, Any], dict[str, Any]]] = []
     total_etf_units: dict[str, int] = {}
     total_deploy_inr: float = 0.0
-    buy_lines: list[str] = []
+    order_lines: list[str] = []
 
-    chunks: list[str] = []
-    current = header
-    for idx, a in enumerate(alerts, start=1):
-        rsi_s = f"{a['rsi_14']:.1f}" if a.get("rsi_14") is not None else "NA"
-        rvol_s = f"{a['rvol']:.2f}x" if a.get("rvol") is not None else "NoVol"
-        past_s = (
-            f"Win {a['last_3_win_rate']:.0f}% | MFE {a['last_3_avg_mfe']:+.1f}% | MAE {a['last_3_avg_mae']:+.1f}%"
-            if a.get("last_3_win_rate") is not None
-            else "No prior touch cycle"
-        )
-        etf_sym = str(a.get("idle_vehicle") or "NIFTYBEES").upper()
+    for a in alerts:
+        etf_sym = str(a.get("idle_vehicle") or idle_default).upper()
         if etf_sym not in price_cache:
             price_cache[etf_sym] = fetch_etf_live_price(etf_sym)
         ticket = compute_order_execution_ticket(a, etf_price=price_cache.get(etf_sym))
+        prepared.append((a, ticket))
 
-        sniper_tag = " [200W SNIPER]" if a.get("is_sniper") else ""
-        step1_txt = (
-            f" | Book 50% (+{ticket['step1_pct']:.0f}%): ₹{ticket['step1_px']:,.2f}"
-            if ticket["step1_px"] > 0 and ("BUY" in a.get("verdict", "") or a.get("verdict") == "LIVE WATCH")
-            else ""
-        )
-        slot_txt = f"\n   Slot Plan: {html.escape(a['slot_recommendation'])}" if a.get("slot_recommendation") else ""
-        order_txt = ""
         if ticket["buy_qty"] > 0 and ("BUY" in a.get("verdict", "") or a.get("verdict") == "LIVE WATCH"):
-            etf_part = (
-                f" | SELL <b>{ticket['etf_units']} {ticket['etf_sym']}</b> (@ ~₹{ticket['etf_price']:,.2f})"
-                if ticket["etf_units"] > 0 and ticket["etf_price"]
-                else f" | Fund from {ticket['etf_sym']}"
-            )
-            order_txt = (
-                f"\n   <b>Order:</b> BUY <b>{ticket['buy_qty']} sh</b> @ ₹{a['close']:,.2f} (₹{ticket['order_val']:,.0f}){etf_part}"
-                f"\n   <b>GTT 50%:</b> SELL <b>{ticket['half_qty']} sh</b> @ ₹{ticket['step1_px']:,.2f} | Trail Rest: -{ticket['trail_pct']:.0f}%"
-            )
             total_deploy_inr += ticket["order_val"]
             if ticket["etf_units"] > 0:
                 total_etf_units[ticket["etf_sym"]] = total_etf_units.get(ticket["etf_sym"], 0) + ticket["etf_units"]
-            buy_lines.append(f"{a['symbol']} ({ticket['buy_qty']} sh)")
+            order_lines.append(
+                f"🟢 BUY <b>{ticket['buy_qty']} sh</b> <b>{html.escape(a['symbol'])}</b> @ ₹{a['close']:,.2f}\n"
+                f"   🎯 GTT 50%: SELL <b>{ticket['half_qty']} sh</b> @ ₹{ticket['step1_px']:,.2f}"
+            )
 
-        block = (
-            f"<b>{idx}. {html.escape(a['symbol'])}</b> [{a['ema_hit']} {a['dist_pct']:+.2f}%]{sniper_tag} — "
-            f"<b>{html.escape(a['verdict'])}</b> (Score: <b>{a['conviction_score']}/100</b>)\n"
-            f"   Status: {html.escape(a['signal_status'])} | Close: ₹{a['close']:,.2f} | RSI: {rsi_s} | RVOL: {rvol_s}\n"
-            f"   Past 3 Touches: {html.escape(past_s)}\n"
-            f"   SL (Fri Close): &lt; ₹{a['invalidation_px']:,.2f}{step1_txt}{slot_txt}{order_txt}\n\n"
+    if total_etf_units and order_lines:
+        etf_tot_str = " + ".join(f"<b>{u} {sym}</b>" for sym, u in total_etf_units.items())
+        header += (
+            f"\n⚡ <b>ZERODHA / DHAN ORDER TICKET</b>\n"
+            f"<blockquote>🔴 SELL {etf_tot_str} (~₹{total_deploy_inr:,.0f})\n"
+            + "\n".join(order_lines)
+            + "</blockquote>\n"
         )
+    else:
+        header += f"\nMatched: <b>{len(alerts)}</b> (No new BUY order today)\n"
+
+    header += "\n━━━━━━━━━━━━━━━━━━━━\n\n"
+
+    chunks: list[str] = []
+    current = header
+    for idx, (a, ticket) in enumerate(prepared, start=1):
+        rsi_s = f"{a['rsi_14']:.1f}" if a.get("rsi_14") is not None else "NA"
+        rvol_s = f"{a['rvol']:.2f}x" if a.get("rvol") is not None else "NoVol"
+        past_s = (
+            f"{a['last_3_win_rate']:.0f}% Win ({a['last_3_avg_mfe']:+.0f}% / {a['last_3_avg_mae']:+.1f}%)"
+            if a.get("last_3_win_rate") is not None
+            else "No prior touch"
+        )
+        verdict = str(a.get("verdict") or "")
+        is_confirmed = "CONFIRMED BUY" in verdict
+        icon = "🟢" if is_confirmed else ("🟡" if "WATCH" in verdict else "🔵")
+        sniper_lbl = "200W Sniper" if a.get("is_sniper") else f"{a['ema_hit']} Setup"
+        slot_short = ""
+        if a.get("slot_recommendation"):
+            sr = str(a["slot_recommendation"])
+            if "PRIORITY BUY" in sr:
+                slot_short = f" · {sr.split('—')[0].strip()}"
+                if "Fresh Sector" in sr:
+                    slot_short += " (Fresh Sector ✓)"
+                elif "Same Sector" in sr:
+                    slot_short += " (Same Sector)"
+
+        if is_confirmed and ticket["buy_qty"] > 0:
+            etf_line = (
+                f"\n• <b>Fund:</b> SELL <b>{ticket['etf_units']} {ticket['etf_sym']}</b> (~₹{ticket['etf_price']:,.2f})"
+                if ticket["etf_units"] > 0 and ticket["etf_price"]
+                else f"\n• <b>Fund:</b> Rotate from {ticket['etf_sym']}"
+            )
+            block = (
+                f"{icon} <b>{idx}. {html.escape(a['symbol'])}</b>  ·  <code>{html.escape(verdict)}</code>\n"
+                f"Score <b>{a['conviction_score']}/100</b>  ·  {sniper_lbl} ({a['dist_pct']:+.2f}%){html.escape(slot_short)}\n\n"
+                f"• <b>Buy Now:</b> ₹{a['close']:,.2f}  (<b>{ticket['buy_qty']} sh</b> ≈ ₹{ticket['order_val']:,.0f})"
+                f"{etf_line}\n"
+                f"• <b>Initial SL (Fri Close):</b> &lt; ₹{a['invalidation_px']:,.2f}\n"
+                f"• <b>Book 50% (+{ticket['step1_pct']:.0f}% GTT):</b> SELL <b>{ticket['half_qty']} sh</b> @ ₹{ticket['step1_px']:,.2f}\n"
+                f"• <b>Trail Balance 50%:</b> -{ticket['trail_pct']:.0f}% Peak\n"
+                f"• <i>RSI {rsi_s} · RVOL {rvol_s} · Past 3: {html.escape(past_s)}</i>\n\n"
+            )
+        else:
+            step1_val = f"₹{ticket['step1_px']:,.2f}" if ticket["step1_px"] > 0 else "NA"
+            block = (
+                f"{icon} <b>{idx}. {html.escape(a['symbol'])}</b>  ·  <code>{html.escape(verdict)}</code>\n"
+                f"Score <b>{a['conviction_score']}/100</b>  ·  {sniper_lbl} ({a['dist_pct']:+.2f}%)\n"
+                f"• <b>CMP:</b> ₹{a['close']:,.2f}  ·  <b>SL:</b> &lt; ₹{a['invalidation_px']:,.2f}  ·  <b>+{ticket['step1_pct']:.0f}%:</b> {step1_val}\n"
+                f"• <i>RSI {rsi_s} · Past 3: {html.escape(past_s)} — Wait for Friday confirmation</i>\n\n"
+            )
+
         if len(current) + len(block) > 3700:
             chunks.append(current)
             current = block
         else:
             current += block
-
-    if total_etf_units and buy_lines:
-        etf_tot_str = " + ".join(f"<b>{u} {sym}</b>" for sym, u in total_etf_units.items())
-        summary_footer = (
-            f"<b>Zerodha / Dhan Execution Summary:</b>\n"
-            f"• SELL ETF: {etf_tot_str} (~₹{total_deploy_inr:,.0f})\n"
-            f"• BUY Stocks: {', '.join(buy_lines)}"
-        )
-        if len(current) + len(summary_footer) > 3900:
-            chunks.append(current)
-            current = summary_footer
-        else:
-            current += summary_footer
 
     if current.strip():
         chunks.append(current)
@@ -277,7 +306,7 @@ def send_telegram_alerts(
 
 def format_habit_d_telegram_messages(evaluated_trades: list[dict[str, Any]]) -> list[str]:
     """Format open Habit D positions (Step-1 booking & Peak trailing SL alerts) for Telegram."""
-    header = f"<b>Habit D Trade Tracker Update ({len(evaluated_trades)} Open Position(s))</b>\n\n"
+    header = f"💼 <b>OPEN POSITIONS · HABIT D ({len(evaluated_trades)})</b>\n\n"
     if not evaluated_trades:
         return [header + "No open Habit D trades currently tracked."]
 
@@ -293,13 +322,16 @@ def format_habit_d_telegram_messages(evaluated_trades: list[dict[str, Any]]) -> 
         bp = float(t.get("buy_price") or 0.0)
         est_sh = int(cap // bp) if (cap > 0 and bp > 0) else 0
         rem_sh = (est_sh - max(1, est_sh // 2)) if (est_sh > 0 and t.get("half_booked")) else est_sh
-        qty_txt = f" | Qty ~{rem_sh} sh -> Park proceeds in {idle_sym}" if rem_sh > 0 else f" | Park exits in {idle_sym}"
+        qty_txt = f"~{rem_sh} sh → Park in <b>{idle_sym}</b>" if rem_sh > 0 else f"Park exits in <b>{idle_sym}</b>"
+        st_txt = str(t.get("action_status") or "")
+        st_icon = "🚨" if any(k in st_txt.upper() for k in ("BOOK", "EXIT", "STOP", "SL")) else "🟢"
         block = (
-            f"<b>{idx}. {html.escape(t['symbol'])}</b> — <b>{html.escape(t['action_status'])}</b>\n"
-            f"   Buy: ₹{t['buy_price']:,.2f} | Close: ₹{t['current_px']:,.2f} ({t['unrealized_pct']:+.1f}%) | Peak: ₹{t['peak_high']:,.2f}\n"
-            f"   {phase} | {sl_lbl}: <b>₹{t['active_sl']:,.2f}</b>{qty_txt}\n"
-            f"   Tax Clock: {html.escape(t['ltcg_progress'])} ({html.escape(t['tax_tier'])})\n"
-            f"   <i>{html.escape(t['next_instruction'])}</i>\n\n"
+            f"{st_icon} <b>{idx}. {html.escape(t['symbol'])}</b>  ·  <code>{html.escape(st_txt)}</code>\n"
+            f"• <b>Buy:</b> ₹{t['buy_price']:,.2f}  ·  <b>CMP:</b> ₹{t['current_px']:,.2f} (<b>{t['unrealized_pct']:+.1f}%</b>)  ·  <b>Peak:</b> ₹{t['peak_high']:,.2f}\n"
+            f"• <b>{phase}</b>\n"
+            f"• <b>{sl_lbl}:</b> ₹{t['active_sl']:,.2f}  ({qty_txt})\n"
+            f"• <b>Tax:</b> {html.escape(t['ltcg_progress'])} ({html.escape(t['tax_tier'])})\n"
+            f"<blockquote><i>{html.escape(t['next_instruction'])}</i></blockquote>\n\n"
         )
         if len(current) + len(block) > 3800:
             chunks.append(current)
