@@ -1,0 +1,21 @@
+# Secrets & private user trade/manual files (keep out of public app repo)
+data/alert_settings.json
+data/my_trades.json
+data/portfolio_config.json
+*.docx
+.streamlit/secrets.toml
+.env
+
+# Regenerable OHLC & Bhavcopy caches
+data/ohlc_stocks/
+data/ohlc_indices/
+data/bhavcopy/
+data/backtest_15y_cache/
+data/constituents/
+
+# Python / Test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+bt_*.csv
+~$*
