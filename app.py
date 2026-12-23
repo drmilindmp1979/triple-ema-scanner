@@ -551,7 +551,7 @@ def _render_alerts_table(
         tr_col = float(filtered["habit_d_trail_pct"].iloc[0]) if "habit_d_trail_pct" in filtered.columns else HABIT_D_TRAIL_PCT
         slot_div_hdr = int(filtered["pool_divisor"].iloc[0]) if "pool_divisor" in filtered.columns else POOL_DIVISOR
 
-        def _short_slot_label(rank_i: int, rec: str) -> str:
+        def _short_slot_label(rank_i: int, rec: str, verdict_txt: str = "") -> str:
             if "PRIORITY BUY" in rec and "Fresh Sector" in rec:
                 return f"#{rank_i} · Fresh Sector"
             if "PRIORITY BUY" in rec and "Same Sector" in rec:
@@ -562,6 +562,8 @@ def _render_alerts_table(
                 return "Already Held"
             if "WAITLIST" in rec:
                 return "Waitlist (Full)"
+            if verdict_txt == "LIVE WATCH" or "Not Confirmed Buy" in rec:
+                return "LIVE WATCH (Wait Fri)"
             return f"Sniper #{rank_i}"
 
         summary_rows = []
@@ -576,7 +578,7 @@ def _render_alerts_table(
             summary_rows.append(
                 {
                     "symbol": item["symbol"],
-                    "priority": _short_slot_label(idx, str(item.get("slot_recommendation") or "")),
+                    "priority": _short_slot_label(idx, str(item.get("slot_recommendation") or ""), str(item.get("verdict") or "")),
                     "deploy_inr": _alloc,
                     "conviction_score": int(item["conviction_score"]),
                     "win_10y": _win,
@@ -669,10 +671,12 @@ def _render_alerts_table(
                 _slot_badge = ":violet-badge[ALREADY HELD]"
             elif "WAITLIST" in _slot_rec:
                 _slot_badge = ":gray-badge[WAITLIST · Pool Full]"
+            elif _verdict_txt == "LIVE WATCH" or "Not Confirmed Buy" in _slot_rec:
+                _slot_badge = ":orange-badge[LIVE WATCH · Deploy ₹0 (Wait Fri)]"
             else:
                 _slot_badge = f":green-badge[SNIPER #{idx}]"
 
-            _verdict_badge = ":orange-badge[LIVE WATCH]" if _verdict_txt == "LIVE WATCH" else ":green-badge[200W Sniper]"
+            _verdict_badge = ":blue-badge[200W Sniper]" if _verdict_txt == "LIVE WATCH" else ":green-badge[200W Sniper]"
 
             with st.container(border=True):
                 c_hdr, c_btns = st.columns([3.8, 1.5], vertical_alignment="center")
