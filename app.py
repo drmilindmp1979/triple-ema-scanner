@@ -147,7 +147,7 @@ _enforce_optional_access_pin()
 _init_state()
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@st.cache_data(ttl=180, show_spinner=False)
 def _cached_nifty_regime() -> dict[str, Any]:
     return compute_nifty_regime(force_refresh=False)
 

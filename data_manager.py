@@ -528,7 +528,7 @@ def fetch_stock_ohlc(
     symbol: str,
     years: int = 10,
     force_refresh: bool = False,
-    stale_hours: float = 4.0,
+    stale_hours: float = 0.05,
 ) -> pd.DataFrame:
     """Fetch daily split-adjusted OHLCV (non-dividend-adjusted, matching TradingView) via Parquet cache."""
     clean_sym = symbol.upper().strip().replace(".NS", "")
@@ -600,7 +600,7 @@ def prefetch_stocks_parallel(
     symbols: list[str],
     years: int = 10,
     force_refresh: bool = False,
-    stale_hours: float = 4.0,
+    stale_hours: float = 0.05,
     batch_size: int = 25,
     progress_cb: Any = None,
 ) -> dict[str, pd.DataFrame]:
@@ -831,7 +831,7 @@ def fetch_index_ohlc(
     index_name: str,
     years: int = 10,
     force_refresh: bool = False,
-    stale_hours: float = 4.0,
+    stale_hours: float = 0.05,
     nse_session: requests.Session | None = None,
     live_quote_row: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
