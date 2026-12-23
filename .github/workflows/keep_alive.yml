@@ -1,0 +1,40 @@
+name: Monthly 3rd-Sunday Keep-Alive
+
+on:
+  schedule:
+    # 20:30 UTC every Saturday = 02:00 AM IST every Sunday (strictly off-market hours)
+    - cron: '30 20 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check if 3rd Sunday IST (day 15-21)
+        id: check_dom
+        run: |
+          DOM=$(TZ=Asia/Kolkata date +%d)
+          echo "IST Day of Month: $DOM"
+          if [ "$DOM" -ge 15 ] && [ "$DOM" -le 21 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check_dom.outputs.run == 'true' || github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+
+      - name: Commit harmless heartbeat timestamp
+        if: steps.check_dom.outputs.run == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          TZ=Asia/Kolkata date "+Last keep-alive: %Y-%m-%d %H:%M IST" > .github/heartbeat.txt
+          git add .github/heartbeat.txt
+          git commit -m "chore: monthly 3rd-Sunday keep-alive heartbeat" || exit 0
+          git push
