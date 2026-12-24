@@ -54,6 +54,7 @@ STRATEGY_PROFILES: dict[str, dict[str, object]] = {
         "trail_pct": 15.0,
         "pool_divisor": 4,
         "idle_vehicle": "NIFTYBEES",
+        "catastrophe_sl_pct": 25.0,
     },
     "MIDCAP_150": {
         "key": "MIDCAP_150",
@@ -64,6 +65,7 @@ STRATEGY_PROFILES: dict[str, dict[str, object]] = {
         "trail_pct": 20.0,
         "pool_divisor": 5,
         "idle_vehicle": "MID150BEES",
+        "catastrophe_sl_pct": 28.0,
     },
 }
 

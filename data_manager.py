@@ -1085,3 +1085,47 @@ def fetch_latest_weekly_delivery_map(force_refresh: bool = False) -> dict[str, d
         except Exception:
             pass
     return out_df.set_index("symbol").to_dict("index")
+
+
+_EARNINGS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def fetch_upcoming_earnings_info(symbol: str, max_age_hours: float = 6.0) -> dict[str, Any]:
+    """Return cached upcoming NSE earnings date info via yfinance calendar (safe on failure)."""
+    clean_sym = str(symbol or "").upper().strip().replace(".NS", "")
+    default: dict[str, Any] = {"earnings_date": None, "days_away": None, "earnings_within_7d": False}
+    if not clean_sym:
+        return default
+    now_ts = time.time()
+    cached_entry = _EARNINGS_CACHE.get(clean_sym)
+    if cached_entry and (now_ts - cached_entry[0]) <= max_age_hours * 3600.0:
+        return dict(cached_entry[1])
+
+    res = dict(default)
+    try:
+        cal = getattr(yf.Ticker(f"{clean_sym}.NS"), "calendar", None)
+        raw_dates: list[Any] = []
+        if isinstance(cal, dict):
+            raw_dates = list(cal.get("Earnings Date") or [])
+        today_d = datetime.now(IST).date()
+        future_dates: list[date] = []
+        for item in raw_dates:
+            try:
+                dt_val = item.date() if isinstance(item, datetime) else (item if isinstance(item, date) else pd.Timestamp(item).date())
+                if dt_val >= today_d:
+                    future_dates.append(dt_val)
+            except Exception:
+                continue
+        if future_dates:
+            nxt = min(future_dates)
+            days_away = int((nxt - today_d).days)
+            res = {
+                "earnings_date": nxt.isoformat(),
+                "days_away": days_away,
+                "earnings_within_7d": 0 <= days_away <= 7,
+            }
+    except Exception:
+        pass
+
+    _EARNINGS_CACHE[clean_sym] = (now_ts, dict(res))
+    return res

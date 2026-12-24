@@ -258,10 +258,16 @@ def evaluate_habit_d_trade(trade: dict[str, Any], weekly_df: pd.DataFrame) -> di
     step1_pct = float(trade.get("step1_pct") or prof["step1_pct"])
     trail_pct = float(trade.get("trail_pct") or prof["trail_pct"])
     idle_vehicle = str(trade.get("idle_vehicle") or prof["idle_vehicle"])
+    cat_sl_pct = float(trade.get("catastrophe_sl_pct") or prof.get("catastrophe_sl_pct") or (28.0 if pb_key == "MIDCAP_150" else 25.0))
     step1_mult = 1.0 + (step1_pct / 100.0)
     trail_mult = 1.0 - (trail_pct / 100.0)
     step1_px = round(entry * step1_mult, 2)
+    cat_trigger_px = round(entry * (1.0 - cat_sl_pct / 100.0), 2)
+    cat_limit_px = round(cat_trigger_px * 0.98, 2)
     cap = float(trade.get("capital_inr") or 250000.0)
+    total_qty = int(cap // entry) if (cap > 0 and entry > 0) else 0
+    half_qty = max(1, total_qty // 2) if total_qty > 0 else 0
+    rem_qty = max(0, total_qty - half_qty) if total_qty > 0 else 0
 
     if trade.get("status") == "CLOSED":
         ex_px = float(trade.get("exit_price") or entry)
@@ -299,6 +305,14 @@ def evaluate_habit_d_trade(trade: dict[str, Any], weekly_df: pd.DataFrame) -> di
             "ltcg_progress": f"{min(days_held, 366)}d / 366d",
             "action_status": "CLOSED",
             "status_tone": "gray",
+            "cat_sl_pct": cat_sl_pct,
+            "cat_trigger_px": cat_trigger_px,
+            "cat_limit_px": cat_limit_px,
+            "total_qty": total_qty,
+            "half_qty": half_qty,
+            "rem_qty": rem_qty,
+            "cat_gtt_status": "CLOSED",
+            "cat_gtt_guide": "Trade closed — cancel any remaining broker GTT orders.",
             "next_instruction": f"Closed at {ex_px:,.2f} ({pre_pct:+.1f}% pre-tax | {post_pct:+.1f}% post-tax).",
         }
 
@@ -322,6 +336,14 @@ def evaluate_habit_d_trade(trade: dict[str, Any], weekly_df: pd.DataFrame) -> di
             "ltcg_progress": "0W / 52W",
             "action_status": "NO DATA",
             "status_tone": "gray",
+            "cat_sl_pct": cat_sl_pct,
+            "cat_trigger_px": cat_trigger_px,
+            "cat_limit_px": cat_limit_px,
+            "total_qty": total_qty,
+            "half_qty": half_qty,
+            "rem_qty": rem_qty,
+            "cat_gtt_status": "CANCEL_OR_HALVE" if trade.get("half_booked") else "ACTIVE_100",
+            "cat_gtt_guide": "",
             "next_instruction": "Refresh market data to update latest weekly price.",
         }
 
@@ -405,12 +427,34 @@ def evaluate_habit_d_trade(trade: dict[str, Any], weekly_df: pd.DataFrame) -> di
                 f"Risk-free 2nd half! Peak: {peak_high:,.2f} | Weekly-close Trail SL (-{trail_pct:.0f}% from peak, floor {entry:,.2f}): {trail_sl:,.2f} | Tax: {tax_tier}."
             )
 
+    cat_gtt_status = "CANCEL_OR_HALVE" if trade.get("half_booked") else "ACTIVE_100"
+    if not trade.get("half_booked"):
+        cat_gtt_guide = (
+            f"Broker GTTs ({total_qty} sh): (1) Step-1 SELL {half_qty} sh @ ₹{step1_px:,.2f} | "
+            f"(2) Catastrophe SELL {total_qty} sh: Trigger ₹{cat_trigger_px:,.2f} / Limit ₹{cat_limit_px:,.2f} (-{cat_sl_pct:.0f}% · 2% buffer). "
+            f"Initial SL (< ₹{init_sl:,.2f}) is Fri-close only (NOT broker stop). Splits/bonuses cancel broker GTTs on ex-date."
+        )
+    else:
+        cat_gtt_guide = (
+            f"Cancel old {total_qty}-sh Catastrophe GTT (₹{cat_trigger_px:,.2f}) in Zerodha/Dhan now! "
+            f"Remaining {rem_qty} sh trails risk-free at Weekly Close < ₹{active_sl:,.2f} (Floor ₹{entry:,.2f}). "
+            f"Leaving a 100% GTT after Step-1 risks short-delivery penalty."
+        )
+
     return {
         **trade,
         "playbook_key": pb_key,
         "step1_pct": step1_pct,
         "trail_pct": trail_pct,
         "idle_vehicle": idle_vehicle,
+        "cat_sl_pct": cat_sl_pct,
+        "cat_trigger_px": cat_trigger_px,
+        "cat_limit_px": cat_limit_px,
+        "total_qty": total_qty,
+        "half_qty": half_qty,
+        "rem_qty": rem_qty,
+        "cat_gtt_status": cat_gtt_status,
+        "cat_gtt_guide": cat_gtt_guide,
         "current_px": round(current_px, 2),
         "step1_target_px": step1_px,
         "peak_high": round(peak_high, 2),

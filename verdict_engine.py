@@ -12,6 +12,7 @@ from config import (
     HABIT_D_STEP1_PCT,
     HABIT_D_TRAIL_PCT,
     INVALIDATION_BUFFER_PCT,
+    get_strategy_profile,
 )
 from episode_engine import TouchEpisode, detect_rsi_divergence, find_touch_episodes, is_bar_touching_ema
 from indicators import classify_ema_stack, find_ema_confluence
@@ -698,6 +699,7 @@ def evaluate_asset(
     upper_wick = float(row["Upper_Wick_Pct"])
     is_green = bool(row["Is_Green"])
     weekly_ret = float(row["Weekly_Ret_Pct"]) if pd.notna(row["Weekly_Ret_Pct"]) else 0.0
+    open_gap_pct = float(row["Open_Gap_Pct"]) if ("Open_Gap_Pct" in row.index and pd.notna(row["Open_Gap_Pct"])) else 0.0
     abnormal_gap = bool(row["Abnormal_Gap"])
 
     ema_stack = classify_ema_stack(row, eligible_emas)
@@ -1054,6 +1056,12 @@ def evaluate_asset(
         radar=trigger_radar,
     )
 
+    _pb_prof = get_strategy_profile(universe_name)
+    _cat_sl_pct = float(_pb_prof.get("catastrophe_sl_pct") or (28.0 if "MIDCAP" in universe_name.upper() else 25.0))
+    _cat_trigger_px = round(close_px * (1.0 - _cat_sl_pct / 100.0), 2)
+    _cat_limit_px = round(_cat_trigger_px * 0.98, 2)
+    _entry_risk_pct = round(((close_px - invalidation_px) / close_px * 100.0), 2) if (close_px > invalidation_px > 0) else 0.0
+
     return {
         "symbol": symbol,
         "name": display_name,
@@ -1093,6 +1101,13 @@ def evaluate_asset(
         "is_green": bool(is_green),
         "lower_wick": round(lower_wick, 2),
         "weekly_ret_pct": round(weekly_ret, 2),
+        "open_gap_pct": round(open_gap_pct, 2),
+        "entry_risk_pct": _entry_risk_pct,
+        "warn_wide_sl": _entry_risk_pct > 15.0,
+        "warn_gap_week": (weekly_ret <= -10.0) or (open_gap_pct <= -8.0),
+        "catastrophe_sl_pct": _cat_sl_pct,
+        "cat_trigger_px": _cat_trigger_px,
+        "cat_limit_px": _cat_limit_px,
         "conviction_score": conviction,
         "score_breakdown": score_breakdown,
         "why_verdict_text": why_verdict_text,

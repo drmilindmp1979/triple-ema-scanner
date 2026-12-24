@@ -16,6 +16,7 @@ import requests
 import yfinance as yf
 
 from config import SETTINGS_FILE
+from data_manager import fetch_upcoming_earnings_info
 
 
 DEFAULT_ALERT_SETTINGS: dict[str, Any] = {
@@ -131,6 +132,9 @@ def compute_order_execution_ticket(
     trail_pct = float(alert.get("habit_d_trail_pct") or 15.0)
     step1_px = float(alert.get("habit_d_step1_px") or (round(close_px * (1.0 + step1_pct / 100.0), 2) if close_px > 0 else 0.0))
     etf_sym = str(alert.get("idle_vehicle") or "NIFTYBEES").upper()
+    cat_pct = float(alert.get("catastrophe_sl_pct") or (28.0 if etf_sym == "MID150BEES" else 25.0))
+    cat_trigger_px = float(alert.get("cat_trigger_px") or (round(close_px * (1.0 - cat_pct / 100.0), 2) if close_px > 0 else 0.0))
+    cat_limit_px = float(alert.get("cat_limit_px") or (round(cat_trigger_px * 0.98, 2) if cat_trigger_px > 0 else 0.0))
 
     buy_qty = int(alloc_inr // close_px) if (alloc_inr > 0 and close_px > 0) else 0
     order_val = round(buy_qty * close_px, 2)
@@ -144,6 +148,9 @@ def compute_order_execution_ticket(
         "step1_pct": step1_pct,
         "trail_pct": trail_pct,
         "step1_px": step1_px,
+        "cat_pct": cat_pct,
+        "cat_trigger_px": cat_trigger_px,
+        "cat_limit_px": cat_limit_px,
         "etf_sym": etf_sym,
         "etf_price": etf_price,
         "etf_units": etf_units,
@@ -196,7 +203,8 @@ def format_telegram_messages(
                 total_etf_units[ticket["etf_sym"]] = total_etf_units.get(ticket["etf_sym"], 0) + ticket["etf_units"]
             order_lines.append(
                 f"🟢 BUY <b>{ticket['buy_qty']} sh</b> <b>{html.escape(a['symbol'])}</b> @ ₹{a['close']:,.2f}\n"
-                f"   🎯 GTT 50%: SELL <b>{ticket['half_qty']} sh</b> @ ₹{ticket['step1_px']:,.2f}"
+                f"   🎯 GTT 50%: SELL <b>{ticket['half_qty']} sh</b> @ ₹{ticket['step1_px']:,.2f}\n"
+                f"   🆘 Crash GTT (-{ticket['cat_pct']:.0f}%): Trig ₹{ticket['cat_trigger_px']:,.2f} / Lim ₹{ticket['cat_limit_px']:,.2f}"
             )
 
     if total_etf_units and order_lines:
@@ -237,6 +245,26 @@ def format_telegram_messages(
                     slot_short += " (Same Sector)"
 
         if is_confirmed and ticket["buy_qty"] > 0:
+            warn_tags: list[str] = []
+            if a.get("asset_type", "STOCK") == "STOCK" and a.get("is_sniper") and a.get("earnings_within_7d") is None:
+                try:
+                    einfo = fetch_upcoming_earnings_info(str(a["symbol"]))
+                except Exception:
+                    einfo = {}
+            else:
+                einfo = {
+                    "earnings_within_7d": bool(a.get("earnings_within_7d")),
+                    "days_away": a.get("earnings_days_away"),
+                    "earnings_date": a.get("earnings_date"),
+                }
+            if einfo.get("earnings_within_7d"):
+                warn_tags.append(f"⚠️ EARNINGS {einfo.get('days_away')}d ({einfo.get('earnings_date')})")
+            if a.get("warn_wide_sl"):
+                warn_tags.append(f"⚠️ Wide SL ({float(a.get('entry_risk_pct') or 0.0):.1f}%)")
+            if a.get("warn_gap_week"):
+                warn_tags.append("⚠️ Gap Week")
+            warn_line = f"\n• <b>Heads-Up:</b> {' · '.join(warn_tags)}" if warn_tags else ""
+
             etf_line = (
                 f"\n• <b>Fund:</b> SELL <b>{ticket['etf_units']} {ticket['etf_sym']}</b> (~₹{ticket['etf_price']:,.2f})"
                 if ticket["etf_units"] > 0 and ticket["etf_price"]
@@ -249,7 +277,8 @@ def format_telegram_messages(
                 f"{etf_line}\n"
                 f"• <b>Initial SL (Fri Close):</b> &lt; ₹{a['invalidation_px']:,.2f}\n"
                 f"• <b>Book 50% (+{ticket['step1_pct']:.0f}% GTT):</b> SELL <b>{ticket['half_qty']} sh</b> @ ₹{ticket['step1_px']:,.2f}\n"
-                f"• <b>Trail Balance 50%:</b> -{ticket['trail_pct']:.0f}% Peak\n"
+                f"• <b>Crash GTT (-{ticket['cat_pct']:.0f}% · {ticket['buy_qty']} sh):</b> Trig ₹{ticket['cat_trigger_px']:,.2f} / Lim ₹{ticket['cat_limit_px']:,.2f}\n"
+                f"• <b>Trail Balance 50%:</b> -{ticket['trail_pct']:.0f}% Peak{warn_line}\n"
                 f"• <i>RSI {rsi_s} · RVOL {rvol_s} · Past 3: {html.escape(past_s)}</i>\n\n"
             )
         else:
@@ -325,11 +354,20 @@ def format_habit_d_telegram_messages(evaluated_trades: list[dict[str, Any]]) -> 
         qty_txt = f"~{rem_sh} sh → Park in <b>{idle_sym}</b>" if rem_sh > 0 else f"Park exits in <b>{idle_sym}</b>"
         st_txt = str(t.get("action_status") or "")
         st_icon = "🚨" if any(k in st_txt.upper() for k in ("BOOK", "EXIT", "STOP", "SL")) else "🟢"
+        cat_pct = float(t.get("cat_sl_pct") or (28.0 if t.get("playbook_key") == "MIDCAP_150" else 25.0))
+        cat_trig = float(t.get("cat_trigger_px") or round(bp * (1.0 - cat_pct / 100.0), 2))
+        cat_lim = float(t.get("cat_limit_px") or round(cat_trig * 0.98, 2))
+        gtt_line = (
+            f"• <b>Broker GTT:</b> ⚠️ Cancel old {est_sh}-sh Crash GTT (now trailing risk-free!)\n"
+            if t.get("half_booked")
+            else f"• <b>Crash GTT (-{cat_pct:.0f}%):</b> SELL {est_sh} sh · Trig ₹{cat_trig:,.2f} / Lim ₹{cat_lim:,.2f}\n"
+        )
         block = (
             f"{st_icon} <b>{idx}. {html.escape(t['symbol'])}</b>  ·  <code>{html.escape(st_txt)}</code>\n"
             f"• <b>Buy:</b> ₹{t['buy_price']:,.2f}  ·  <b>CMP:</b> ₹{t['current_px']:,.2f} (<b>{t['unrealized_pct']:+.1f}%</b>)  ·  <b>Peak:</b> ₹{t['peak_high']:,.2f}\n"
             f"• <b>{phase}</b>\n"
             f"• <b>{sl_lbl}:</b> ₹{t['active_sl']:,.2f}  ({qty_txt})\n"
+            f"{gtt_line}"
             f"• <b>Tax:</b> {html.escape(t['ltcg_progress'])} ({html.escape(t['tax_tier'])})\n"
             f"<blockquote><i>{html.escape(t['next_instruction'])}</i></blockquote>\n\n"
         )

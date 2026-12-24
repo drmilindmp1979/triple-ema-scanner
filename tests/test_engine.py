@@ -568,3 +568,77 @@ def test_cloud_github_sync_roundtrip_and_retry(tmp_path, monkeypatch) -> None:
     assert ok_push is True
     assert put_calls["n"] == 2
     assert cloud_sync._SHA_CACHE["data/my_trades.json"] == "sha_final"
+
+
+def test_dynamic_catastrophe_gtt_and_warning_tags() -> None:
+    from alerts import compute_order_execution_ticket, format_habit_d_telegram_messages, format_telegram_messages
+    from trade_tracker import evaluate_habit_d_trade
+
+    dates = pd.date_range("2026-01-02", periods=6, freq="W-FRI")
+    wdf = pd.DataFrame(
+        {
+            "Open": [1000.0] * 6,
+            "High": [1050.0, 1080.0, 1140.0, 1150.0, 1120.0, 1100.0],
+            "Low": [980.0] * 6,
+            "Close": [1000.0, 1040.0, 1135.0, 1140.0, 1090.0, 1080.0],
+            "IsClosed": [True] * 6,
+        },
+        index=dates,
+    )
+    t_mid = {
+        "id": "m1",
+        "symbol": "XYZMID",
+        "buy_date": "2026-01-02",
+        "buy_price": 1000.0,
+        "initial_sl": 860.0,
+        "capital_inr": 200000.0,
+        "playbook_key": "MIDCAP_150",
+        "half_booked": False,
+        "status": "OPEN",
+    }
+    ev1 = evaluate_habit_d_trade(t_mid, wdf)
+    assert ev1["cat_sl_pct"] == 28.0
+    assert ev1["cat_trigger_px"] == 720.0
+    assert ev1["cat_limit_px"] == 705.6
+    assert ev1["total_qty"] == 200
+    assert ev1["half_qty"] == 100
+    assert ev1["cat_gtt_status"] == "ACTIVE_100"
+
+    t_mid["half_booked"] = True
+    t_mid["half_booked_price"] = 1130.0
+    ev2 = evaluate_habit_d_trade(t_mid, wdf)
+    assert ev2["cat_gtt_status"] == "CANCEL_OR_HALVE"
+    assert "Cancel old 200-sh Catastrophe GTT" in ev2["cat_gtt_guide"]
+    hd_msg = "\n".join(format_habit_d_telegram_messages([ev2]))
+    assert "Cancel old 200-sh Crash GTT" in hd_msg
+
+    sample_alert = {
+        "symbol": "NTPC",
+        "ema_hit": "200W",
+        "dist_pct": 2.5,
+        "verdict": "CONFIRMED BUY",
+        "is_sniper": True,
+        "conviction_score": 88,
+        "signal_status": "CONFIRMED (Prior Close)",
+        "close": 1000.0,
+        "invalidation_px": 920.0,
+        "rsi_14": 44.0,
+        "rvol": 1.1,
+        "recommended_capital_inr": 250000.0,
+        "habit_d_step1_pct": 12.0,
+        "habit_d_trail_pct": 15.0,
+        "idle_vehicle": "NIFTYBEES",
+        "earnings_within_7d": True,
+        "earnings_days_away": 4,
+        "earnings_date": "2027-01-28",
+        "warn_wide_sl": True,
+        "entry_risk_pct": 16.0,
+    }
+    tk = compute_order_execution_ticket(sample_alert, etf_price=290.0)
+    assert tk["cat_pct"] == 25.0
+    assert tk["cat_trigger_px"] == 750.0
+    assert tk["cat_limit_px"] == 735.0
+    tg_txt = "\n".join(format_telegram_messages("NIFTY 50 + NEXT 50", [sample_alert], etf_prices={"NIFTYBEES": 290.0}))
+    assert "Crash GTT (-25%" in tg_txt
+    assert "EARNINGS 4d" in tg_txt
+    assert "Wide SL (16.0%)" in tg_txt

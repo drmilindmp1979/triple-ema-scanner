@@ -43,6 +43,7 @@ from config import (
 from data_manager import (
     fetch_all_nse_indices_catalog,
     fetch_equity_master,
+    fetch_upcoming_earnings_info,
     get_cache_stats,
     get_recent_ipos,
     load_watchlist,
@@ -456,14 +457,28 @@ def _track_trade_dialog(preset: dict[str, Any]) -> None:
     prof = STRATEGY_PROFILES.get(pb_key, STRATEGY_PROFILES["LARGE_NEXT50"])
     s1_pct = float(preset.get("step1_pct") or prof["step1_pct"])
     tr_pct = float(preset.get("trail_pct") or prof["trail_pct"])
+    cat_pct = float(prof.get("catastrophe_sl_pct") or (28.0 if pb_key == "MIDCAP_150" else 25.0))
     idle_v = str(preset.get("idle_vehicle") or prof["idle_vehicle"])
     div_v = int(prof["pool_divisor"])
     st.caption(
-        f"**{prof['label']} (`{idle_v}` · Pool ÷ {div_v}):** Tracks `+{s1_pct:.0f}%` partial booking (50%) "
-        f"and `-{tr_pct:.0f}%` weekly-close trailing SL (Floor: Entry)."
+        f"**{prof['label']} (`{idle_v}` · Pool ÷ {div_v}):** Tracks `+{s1_pct:.0f}%` partial booking (50%), "
+        f"`-{tr_pct:.0f}%` weekly-close trailing SL (Floor: Entry), and `-{cat_pct:.0f}%` emergency Catastrophe GTT."
     )
     budget = load_portfolio_budget(playbook_key=pb_key)
     default_cap = float(preset.get("capital_inr") or round(budget["total_pool_inr"] / max(div_v, 1), 0) or 200000.0)
+    _pre_px = float(preset.get("buy_price", 100.0))
+    _pre_qty = int(default_cap // _pre_px) if (_pre_px > 0 and default_cap > 0) else 0
+    _pre_half = max(1, _pre_qty // 2) if _pre_qty > 0 else 0
+    _pre_s1 = round(_pre_px * (1.0 + s1_pct / 100.0), 2)
+    _pre_cat_trig = round(_pre_px * (1.0 - cat_pct / 100.0), 2)
+    _pre_cat_lim = round(_pre_cat_trig * 0.98, 2)
+    if _pre_qty > 0:
+        st.info(
+            f"**Day-1 Zerodha/Dhan GTTs (~{_pre_qty} sh):** "
+            f"(1) Step-1 SELL **{_pre_half} sh** @ **₹{_pre_s1:,.2f}** · "
+            f"(2) Catastrophe SELL **{_pre_qty} sh**: Trigger **₹{_pre_cat_trig:,.2f}** / Limit **₹{_pre_cat_lim:,.2f}** (-{cat_pct:.0f}% · 2% buffer). "
+            f"Cancel/halve Catastrophe GTT once Step-1 fills."
+        )
     with st.form("confirm_habit_d_form"):
         sym = st.text_input("Symbol / Index", value=preset.get("symbol", "")).strip().upper()
         c1, c2 = st.columns(2)
@@ -660,6 +675,11 @@ def _render_alerts_table(
             _win_lbl = str(item.get("rule_backtest_label") or "")
             _sector = str(item.get("industry") or "")
             _verdict_txt = str(item.get("verdict") or "CONFIRMED BUY")
+            _cat_pct = float(item.get("catastrophe_sl_pct") or (28.0 if item.get("playbook_key") == "MIDCAP_150" else 25.0))
+            _cat_trig = float(item.get("cat_trigger_px") or round(_entry_px * (1.0 - _cat_pct / 100.0), 2))
+            _cat_lim = float(item.get("cat_limit_px") or round(_cat_trig * 0.98, 2))
+            _qty_est = int(_alloc_inr // _entry_px) if (_alloc_inr > 0 and _entry_px > 0) else 0
+            _e_info = fetch_upcoming_earnings_info(item["symbol"]) if asset_type == "STOCK" else {"earnings_within_7d": False}
 
             if "PRIORITY BUY" in _slot_rec and "Fresh Sector" in _slot_rec:
                 _slot_badge = f":green-badge[PRIORITY #{idx} · Fresh Sector]"
@@ -687,6 +707,12 @@ def _render_alerts_table(
                         _badges.append(f":green-badge[{_win_lbl}]")
                     if _sector:
                         _badges.append(f":gray-badge[{_sector}]")
+                    if _e_info.get("earnings_within_7d"):
+                        _badges.append(f":orange-badge[⚠ EARNINGS IN {_e_info.get('days_away')}D ({_e_info.get('earnings_date')})]")
+                    if item.get("warn_wide_sl"):
+                        _badges.append(f":orange-badge[⚠ Wide SL ({float(item.get('entry_risk_pct') or 0.0):.1f}%)]")
+                    if item.get("warn_gap_week"):
+                        _badges.append(":red-badge[⚠ Gap Week]")
                     st.markdown(" ".join(_badges))
                 with c_btns:
                     b1, b2 = st.columns(2)
@@ -751,9 +777,26 @@ def _render_alerts_table(
                         border=True,
                     )
 
+                _cat_qty_lbl = f"{_qty_est} sh" if _qty_est > 0 else "100% qty"
                 st.caption(
-                    f"200W EMA ₹{_ema_px:,.2f} ({_dist_pct:+.1f}%) · {item['signal_status']} · {_slot_rec}"
+                    f"200W EMA ₹{_ema_px:,.2f} ({_dist_pct:+.1f}%) · {item['signal_status']} · {_slot_rec} · "
+                    f"**Broker Catastrophe GTT (-{_cat_pct:.0f}% · {_cat_qty_lbl}):** Trigger ₹{_cat_trig:,.2f} / Limit ₹{_cat_lim:,.2f} (-2% buffer)"
                 )
+                _warn_notes: list[str] = []
+                if _e_info.get("earnings_within_7d"):
+                    _warn_notes.append(
+                        f"**⚠ Earnings in {_e_info.get('days_away')}d ({_e_info.get('earnings_date')}):** Prioritize clean Fresh Sector first, or deploy 50% now & 50% next Friday."
+                    )
+                if item.get("warn_wide_sl"):
+                    _warn_notes.append(
+                        f"**⚠ Wide SL ({float(item.get('entry_risk_pct') or 0.0):.1f}%):** Strong bounce off EMA (Catastrophe GTT caps tail; use 75% size if rupee risk feels high)."
+                    )
+                if item.get("warn_gap_week"):
+                    _warn_notes.append(
+                        "**⚠ Gap Week:** Check NSE news for 60s — take broad selloffs normally, skip company-specific governance/fraud shocks."
+                    )
+                if _warn_notes:
+                    st.warning(" | ".join(_warn_notes))
 
                 with st.expander("Why it qualifies & past 200W bounces", icon=":material/insights:"):
                     _guards = item.get("guard_badges") or []
@@ -1913,6 +1956,10 @@ with tab_trades:
                         st.markdown(f":{tone}-badge[{ev_tr['action_status']}]")
                         st.markdown(f":blue-badge[{_tr_pb_lbl} · +{_tr_s1:.0f}%/-{_tr_tr:.0f}%]")
                         st.markdown(f":gray-badge[{ev_tr['tax_tier']} · {ev_tr['ltcg_progress']}]")
+                        if not ev_tr.get("half_booked") and ev_tr.get("asset_type", "STOCK") == "STOCK":
+                            _tr_earn = fetch_upcoming_earnings_info(ev_tr["symbol"])
+                            if _tr_earn.get("earnings_within_7d"):
+                                st.markdown(f":orange-badge[⚠ EARNINGS IN {_tr_earn.get('days_away')}D ({_tr_earn.get('earnings_date')})]")
                 with c_tb:
                     with st.container(horizontal=True):
                         if st.button("Chart", key=f"tr_chart_{ev_tr['id']}", icon=":material/candlestick_chart:"):
@@ -1940,12 +1987,25 @@ with tab_trades:
                     st.metric("Latest Close", f"₹{ev_tr['current_px']:,.2f}", f"{ev_tr['unrealized_pct']:+.2f}%", border=True)
                     st.metric("Peak Since Buy", f"₹{ev_tr['peak_high']:,.2f}", border=True)
                     if not ev_tr.get("half_booked"):
-                        st.metric(f"Step 1 Target (+{_tr_s1:.0f}%)", f"₹{ev_tr['step1_target_px']:,.2f}", "Book 50% here", border=True)
-                        st.metric("Initial SL (Wk Close)", f"₹{ev_tr['active_sl']:,.2f}", border=True)
+                        st.metric(f"Step 1 Target (+{_tr_s1:.0f}%)", f"₹{ev_tr['step1_target_px']:,.2f}", f"GTT Sell {ev_tr['half_qty']} sh", border=True)
+                        st.metric("Initial SL (Fri Close)", f"< ₹{ev_tr['active_sl']:,.2f}", "NOT broker intraday", border=True)
+                        st.metric(
+                            f"Catastrophe GTT (-{ev_tr['cat_sl_pct']:.0f}%)",
+                            f"₹{ev_tr['cat_trigger_px']:,.2f}",
+                            f"Lim ₹{ev_tr['cat_limit_px']:,.2f} · {ev_tr['total_qty']} sh",
+                            delta_color="off",
+                            delta_arrow="off",
+                            border=True,
+                        )
                     else:
-                        st.metric("50% Booked At", f"₹{float(ev_tr.get('half_booked_price') or ev_tr['step1_target_px']):,.2f}", "Cash locked ✓", border=True)
-                        st.metric(f"Trail SL (-{_tr_tr:.0f}% Peak)", f"₹{ev_tr['active_sl']:,.2f}", f"Floor: ₹{ev_tr['buy_price']:,.2f}", border=True)
+                        st.metric("50% Booked At", f"₹{float(ev_tr.get('half_booked_price') or ev_tr['step1_target_px']):,.2f}", f"Cancel old {ev_tr['total_qty']}-sh GTT", border=True)
+                        st.metric(f"Trail SL (-{_tr_tr:.0f}% Peak)", f"< ₹{ev_tr['active_sl']:,.2f}", f"Floor ₹{ev_tr['buy_price']:,.2f} · {ev_tr['rem_qty']} sh", border=True)
                     st.metric("Est. Post-Tax P&L", f"₹{ev_tr['est_net_inr']:+,.0f}", f"{ev_tr['post_tax_pct']:+.2f}%", border=True)
+
+                if ev_tr.get("cat_gtt_status") == "CANCEL_OR_HALVE":
+                    st.warning(f"**Broker GTT Action Required:** {ev_tr['cat_gtt_guide']}")
+                elif ev_tr.get("cat_gtt_guide"):
+                    st.caption(f"🛡️ **{ev_tr['cat_gtt_guide']}**")
 
                 with st.container(horizontal=True):
                     if not ev_tr.get("half_booked"):
@@ -1980,6 +2040,15 @@ with tab_trades:
             c_df = pd.DataFrame(closed_eval)
             show_c = ["symbol", "buy_date", "buy_price", "half_booked", "half_booked_price", "exit_date", "exit_price", "unrealized_pct", "post_tax_pct", "est_net_inr", "tax_tier"]
             st.dataframe(c_df[[c for c in show_c if c in c_df.columns]], hide_index=True)
+
+    with st.expander("Broker GTT, Limit Buffer & Warning Badge Playbook (Zerodha / Dhan)", icon=":material/shield:"):
+        st.markdown(
+            "- **Catastrophe GTT (`-25%` Large-Cap / `-28%` Midcap 150):** Your normal Initial SL is checked **only on Friday close** (`3:15–3:25 PM`). Place an emergency Catastrophe Sell GTT (`100%` shares) at `-25%` (`N50/Next50`) or `-28%` (`Midcap 150`) to cap black-swan mid-week crashes without causing whipsaws.\n"
+            "- **Use `-2%` Limit Buffer (or Market MPP):** Never set `Trigger = Limit` on a Sell GTT—during a fast 9:15 AM gap-down, set `Limit = Trigger × 0.98` (~2% below Trigger) so NSE fills at the best available price instead of leaving the order unexecuted.\n"
+            "- **Cancel / Halve Immediately After Step-1 (`+12% / +13%`):** Brokers do not reduce your separate 100% Catastrophe GTT when your 50% Step-1 GTT fills. As soon as you click **Mark 50% Booked**, **cancel** the old 100% Catastrophe GTT (your remaining 50% is now trailing risk-free at `Cost`), preventing short-delivery auction penalties.\n"
+            "- **Corporate Actions (Splits / Bonuses / Demergers):** Zerodha & Dhan auto-cancel GTTs on ex-date—re-place your adjusted Step-1 GTT (`qty × split ratio`, `target ÷ ratio`).\n"
+            "- **Informational Warning Badges (Do NOT Blindly Block):** `⚠ EARNINGS IN ≤7D` → prefer clean Fresh Sector first or deploy 50% now + 50% next Friday · `⚠ Wide SL (>15%)` → strong EMA bounces (use 75% size only if uncomfortable) · `⚠ Gap Week` → check NSE news for 60s (take broad market panic normally, skip fraud/auditor shocks)."
+        )
 
 
 # ===========================================================================
