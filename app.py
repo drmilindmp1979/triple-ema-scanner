@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 import hmac
+import importlib
 import io
 import os
 from typing import Any
@@ -40,11 +41,12 @@ from config import (
     STRATEGY_PROFILES,
     get_strategy_profile,
 )
+import data_manager as _dm_mod
+if not hasattr(_dm_mod, "get_current_week_holiday_notice") or not hasattr(_dm_mod, "fetch_upcoming_earnings_info"):
+    importlib.reload(_dm_mod)
 from data_manager import (
-    effective_week_close_date,
     fetch_all_nse_indices_catalog,
     fetch_equity_master,
-    fetch_nse_trading_holidays,
     fetch_upcoming_earnings_info,
     get_cache_stats,
     get_current_week_holiday_notice,
