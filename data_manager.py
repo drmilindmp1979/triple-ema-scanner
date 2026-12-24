@@ -963,17 +963,114 @@ def build_weekly_bars(
     market_closed_today = (now.hour, now.minute) >= (15, 30)
 
     last_week_fri = weekly.index[-1].date()
-    is_live_week = (today_d < last_week_fri) or (today_d == last_week_fri and not market_closed_today)
+    holidays = fetch_nse_trading_holidays(force_refresh=False)
+    eff_close_d, _ = effective_week_close_date(last_week_fri, holidays)
+    is_live_week = (today_d < eff_close_d) or (today_d == eff_close_d and not market_closed_today)
 
     weekly["IsClosed"] = True
     if is_live_week:
         weekly.iloc[-1, weekly.columns.get_loc("IsClosed")] = False
         days_elapsed = max(int(weekly["TradingDays"].iloc[-1]), 1)
-        pace_ratio = min(days_elapsed / 5.0, 1.0)
+        week_mon = last_week_fri - timedelta(days=last_week_fri.weekday())
+        expected_tdays = sum(1 for k in range(5) if (week_mon + timedelta(days=k)) not in holidays)
+        pace_ratio = min(days_elapsed / float(max(expected_tdays, 1)), 1.0)
     else:
         pace_ratio = 1.0
 
     return weekly, is_live_week, pace_ratio
+
+
+_FALLBACK_NSE_HOLIDAYS: dict[date, str] = {
+    date(2026, 4, 3): "Good Friday",
+    date(2026, 5, 1): "Maharashtra Day",
+    date(2026, 6, 26): "Muharram",
+    date(2026, 10, 2): "Mahatma Gandhi Jayanti",
+    date(2026, 12, 25): "Christmas",
+}
+_HOLIDAY_CACHE: tuple[float, dict[date, str]] | None = None
+
+
+def fetch_nse_trading_holidays(force_refresh: bool = False, max_age_hours: float = 168.0) -> dict[date, str]:
+    """Fetch and cache NSE Capital Market (CM) equity trading holidays."""
+    global _HOLIDAY_CACHE
+    now_ts = time.time()
+    if not force_refresh and _HOLIDAY_CACHE is not None and (now_ts - _HOLIDAY_CACHE[0]) <= 21600.0:
+        return dict(_HOLIDAY_CACHE[1])
+
+    cache_path = CONSTITUENT_CACHE_DIR / "nse_holidays_cm.json"
+    out: dict[date, str] = dict(_FALLBACK_NSE_HOLIDAYS)
+    loaded_fresh = False
+
+    if not force_refresh and _is_fresh(cache_path, max_age_hours=max_age_hours):
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    out[date.fromisoformat(str(k))] = str(v)
+                loaded_fresh = True
+        except Exception:
+            loaded_fresh = False
+
+    if not loaded_fresh:
+        try:
+            sess = _nse_session()
+            resp = sess.get("https://www.nseindia.com/api/holiday-master?type=trading", timeout=10)
+            if resp.status_code == 200:
+                cm_rows = resp.json().get("CM") or []
+                fetched: dict[str, str] = {}
+                for row in cm_rows:
+                    dt_str = str(row.get("tradingDate") or "").strip()
+                    desc = str(row.get("description") or "NSE Holiday").strip()
+                    try:
+                        parsed_d = datetime.strptime(dt_str, "%d-%b-%Y").date()
+                        out[parsed_d] = desc
+                        fetched[parsed_d.isoformat()] = desc
+                    except Exception:
+                        continue
+                if fetched:
+                    try:
+                        cache_path.write_text(json.dumps(fetched, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    _HOLIDAY_CACHE = (now_ts, dict(out))
+    return out
+
+
+def effective_week_close_date(
+    week_fri: date,
+    holidays: dict[date, str] | None = None,
+) -> tuple[date, str | None]:
+    """Return the actual final NSE trading day for the week ending `week_fri` (e.g. Thursday if Friday is a holiday)."""
+    hols = holidays if holidays is not None else fetch_nse_trading_holidays(force_refresh=False)
+    skipped_desc: str | None = hols.get(week_fri)
+    cur = week_fri
+    week_mon = week_fri - timedelta(days=week_fri.weekday())
+    while cur > week_mon and cur in hols:
+        if skipped_desc is None:
+            skipped_desc = hols.get(cur)
+        cur = cur - timedelta(days=1)
+    return cur, skipped_desc
+
+
+def get_current_week_holiday_notice(now_ist: datetime | None = None) -> str | None:
+    """Return a user-facing notice when this week's Friday is an NSE trading holiday."""
+    now = now_ist or datetime.now(IST)
+    today_d = now.date()
+    if today_d.weekday() > 4:
+        return None
+    week_fri = today_d + timedelta(days=(4 - today_d.weekday()))
+    hols = fetch_nse_trading_holidays(force_refresh=False)
+    eff_d, hol_desc = effective_week_close_date(week_fri, hols)
+    if eff_d < week_fri and hol_desc:
+        when_lbl = "TODAY" if today_d == eff_d else eff_d.strftime("%A, %d %b")
+        return (
+            f"NSE Holiday Notice: Friday ({week_fri.strftime('%d %b')}, {hol_desc}) is closed — "
+            f"{when_lbl} ({eff_d.strftime('%d %b')}) 3:15–3:30 PM IST is this week's final weekly candle close."
+        )
+    return None
 
 
 def get_cache_stats() -> dict[str, Any]:

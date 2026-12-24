@@ -41,10 +41,13 @@ from config import (
     get_strategy_profile,
 )
 from data_manager import (
+    effective_week_close_date,
     fetch_all_nse_indices_catalog,
     fetch_equity_master,
+    fetch_nse_trading_holidays,
     fetch_upcoming_earnings_info,
     get_cache_stats,
+    get_current_week_holiday_notice,
     get_recent_ipos,
     load_watchlist,
     save_custom_constituent_csv,
@@ -1187,6 +1190,9 @@ tab_scan, tab_deep, tab_bt, tab_trades, tab_cfg = st.tabs(
 # TAB 1: SCANNER & INDEX RADAR
 # ===========================================================================
 with tab_scan:
+    _hol_notice = get_current_week_holiday_notice()
+    if _hol_notice:
+        st.warning(f"📅 **{_hol_notice}**")
     radar_mode = st.segmented_control(
         "Scan Target",
         options=["Stock Universe Scan", "NSE Indices Radar"],

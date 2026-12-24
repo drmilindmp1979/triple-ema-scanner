@@ -642,3 +642,28 @@ def test_dynamic_catastrophe_gtt_and_warning_tags() -> None:
     assert "Crash GTT (-25%" in tg_txt
     assert "EARNINGS 4d" in tg_txt
     assert "Wide SL (16.0%)" in tg_txt
+
+
+def test_nse_holiday_shifts_week_close_to_thursday() -> None:
+    from datetime import date, datetime
+    from data_manager import IST, build_weekly_bars, effective_week_close_date, get_current_week_holiday_notice
+
+    eff_d, desc = effective_week_close_date(date(2026, 12, 25), {date(2026, 12, 25): "Christmas"})
+    assert eff_d == date(2026, 12, 24)
+    assert desc == "Christmas"
+
+    days = pd.date_range("2026-12-21", "2026-12-24", freq="B")
+    daily = pd.DataFrame(
+        {"Open": 100.0, "High": 105.0, "Low": 98.0, "Close": 102.0, "Volume": 100000.0},
+        index=days,
+    )
+    # Thursday 11:00 AM IST -> still live; Thursday 15:35 PM IST -> closed (because Friday Dec 25 is Christmas)
+    _, is_live_am, _ = build_weekly_bars(daily, now_ist=datetime(2026, 12, 24, 11, 0, tzinfo=IST))
+    w_pm, is_live_pm, pace_pm = build_weekly_bars(daily, now_ist=datetime(2026, 12, 24, 15, 35, tzinfo=IST))
+    assert is_live_am is True
+    assert is_live_pm is False
+    assert bool(w_pm["IsClosed"].iloc[-1]) is True
+    assert pace_pm == 1.0
+
+    notice = get_current_week_holiday_notice(now_ist=datetime(2026, 12, 24, 11, 0, tzinfo=IST))
+    assert notice is not None and "Christmas" in notice and "TODAY" in notice
