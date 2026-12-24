@@ -667,3 +667,11 @@ def test_nse_holiday_shifts_week_close_to_thursday() -> None:
 
     notice = get_current_week_holiday_notice(now_ist=datetime(2026, 12, 24, 11, 0, tzinfo=IST))
     assert notice is not None and "Christmas" in notice and "TODAY" in notice
+
+    from run_telegram_check import should_run_scheduled_check
+    # Normal week (Dec 17 Thu / Dec 18 Fri 2026): Thursday skips, Friday runs
+    assert should_run_scheduled_check(datetime(2026, 12, 17, 15, 10, tzinfo=IST))[0] is False
+    assert should_run_scheduled_check(datetime(2026, 12, 18, 15, 10, tzinfo=IST))[0] is True
+    # Christmas holiday week (Dec 24 Thu / Dec 25 Fri 2026): Thursday runs, Friday skips
+    assert should_run_scheduled_check(datetime(2026, 12, 24, 15, 10, tzinfo=IST))[0] is True
+    assert should_run_scheduled_check(datetime(2026, 12, 25, 15, 10, tzinfo=IST))[0] is False

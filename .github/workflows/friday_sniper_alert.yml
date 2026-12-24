@@ -2,8 +2,8 @@ name: Friday 3:10 PM IST Sniper Telegram Alert
 
 on:
   schedule:
-    # 09:40 UTC = 3:10 PM IST every Friday (delivers ~3:10-3:18 PM IST depending on GitHub queue jitter)
-    - cron: '40 9 * * 5'
+    # 09:40 UTC (3:10 PM IST) Thu & Fri; --holiday-aware runs only on Friday or on Thursday when Friday is an NSE holiday
+    - cron: '40 9 * * 4,5'
   workflow_dispatch:
     inputs:
       include_atr_near:
@@ -41,4 +41,8 @@ jobs:
           GITHUB_SYNC_TOKEN: ${{ secrets.SYNC_PAT }}
           GITHUB_SYNC_REPO: drmilindmp1979/triple-ema-data
         run: |
-          python run_telegram_check.py --force-refresh
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            python run_telegram_check.py --force-refresh --holiday-aware
+          else
+            python run_telegram_check.py --force-refresh
+          fi

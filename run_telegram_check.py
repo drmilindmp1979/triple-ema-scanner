@@ -15,6 +15,7 @@ after saving your Telegram / Email credentials in Tab 5 of the app.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta
 
 from alerts import (
     fetch_etf_live_price,
@@ -25,6 +26,12 @@ from alerts import (
 )
 from cloud_sync import is_github_sync_enabled, sync_all_from_github
 from config import get_strategy_profile
+from data_manager import (
+    IST,
+    effective_week_close_date,
+    fetch_nse_trading_holidays,
+    get_current_week_holiday_notice,
+)
 from scanner_service import scan_stock_universe
 from trade_tracker import (
     allocate_sniper_slots,
@@ -93,6 +100,22 @@ def _scan_playbook_sleeve(
         print(f"[{universe_name} EMAIL] {ok_e}: {msg_e}")
 
 
+def should_run_scheduled_check(now_ist: datetime | None = None) -> tuple[bool, str]:
+    """Return (True, reason) only on the week's effective NSE close day (Friday, or Thursday if Friday is an NSE holiday)."""
+    now = now_ist or datetime.now(IST)
+    today_d = now.date()
+    if today_d.weekday() > 4:
+        return False, f"Skipping scheduled run on {today_d}: weekend market closed."
+    week_fri = today_d + timedelta(days=(4 - today_d.weekday()))
+    hols = fetch_nse_trading_holidays(force_refresh=False)
+    eff_close_d, hol_desc = effective_week_close_date(week_fri, hols)
+    if today_d == eff_close_d:
+        notice = get_current_week_holiday_notice(now_ist=now)
+        return True, notice or f"Regular Friday close ({today_d})."
+    why = f"Friday {week_fri} is {hol_desc}" if hol_desc else f"effective week close is {eff_close_d}"
+    return False, f"Skipping scheduled run on {today_d} ({why})."
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Send Dual-Playbook Sniper + Order Qty + Habit D alerts.")
     parser.add_argument("--universe", choices=["BOTH", "LARGE_NEXT50", "MIDCAP_150"], default="BOTH", help="Which playbook(s) to scan")
@@ -100,7 +123,14 @@ def main() -> None:
     parser.add_argument("--force-refresh", action="store_true", help="Force refresh market data cache.")
     parser.add_argument("--always-send-trades", action="store_true", help="Send Habit D open trade status even if no trigger today.")
     parser.add_argument("--skip-empty", action="store_true", help="Do not send a message when 0 Snipers match.")
+    parser.add_argument("--holiday-aware", action="store_true", help="Run only on the week's effective NSE closing day (Thursday if Friday is a holiday).")
     args = parser.parse_args()
+
+    if args.holiday_aware:
+        ok_day, day_msg = should_run_scheduled_check()
+        print(day_msg)
+        if not ok_day:
+            return
 
     if is_github_sync_enabled():
         ok_gh, msg_gh = sync_all_from_github()
