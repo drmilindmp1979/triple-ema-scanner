@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 import hmac
 import importlib
+import inspect
 import io
 import os
 from typing import Any
@@ -15,19 +16,14 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
-from alerts import (
-    filter_alerts_for_dispatch,
-    load_alert_settings,
-    save_alert_settings,
-    send_email_alerts,
-    send_habit_d_telegram_alerts,
-    send_telegram_alerts,
-)
 from cloud_sync import (
     is_github_sync_enabled,
     push_all_to_github,
     sync_all_from_github,
 )
+import config as _cfg_mod
+if "catastrophe_sl_pct" not in _cfg_mod.STRATEGY_PROFILES.get("LARGE_NEXT50", {}):
+    importlib.reload(_cfg_mod)
 from config import (
     CORE_NSE_INDICES,
     DEFAULT_MIN_PRICE_INR,
@@ -62,6 +58,9 @@ from scanner_service import (
     scan_nse_indices,
     scan_stock_universe,
 )
+import trade_tracker as _tt_mod
+if "cat_gtt_status" not in inspect.getsource(_tt_mod.evaluate_habit_d_trade):
+    importlib.reload(_tt_mod)
 from trade_tracker import (
     add_trade,
     allocate_sniper_slots,
@@ -73,6 +72,17 @@ from trade_tracker import (
     load_trades,
     mark_half_booked,
     save_portfolio_budget,
+)
+import alerts as _al_mod
+if "cat_trigger_px" not in inspect.getsource(_al_mod.compute_order_execution_ticket):
+    importlib.reload(_al_mod)
+from alerts import (
+    filter_alerts_for_dispatch,
+    load_alert_settings,
+    save_alert_settings,
+    send_email_alerts,
+    send_habit_d_telegram_alerts,
+    send_telegram_alerts,
 )
 from verdict_engine import sniper_mask_df
 
@@ -1990,25 +2000,33 @@ with tab_trades:
                 else:
                     st.info(f"**Next Action:** {ev_tr['next_instruction']}")
 
+                _tr_bp = float(ev_tr.get("buy_price") or 0.0)
+                _tr_cap = float(ev_tr.get("capital_inr") or 250000.0)
+                _tr_tot_qty = int(ev_tr.get("total_qty") or (int(_tr_cap // _tr_bp) if (_tr_cap > 0 and _tr_bp > 0) else 0))
+                _tr_half_qty = int(ev_tr.get("half_qty") or (max(1, _tr_tot_qty // 2) if _tr_tot_qty > 0 else 0))
+                _tr_rem_qty = int(ev_tr.get("rem_qty") or max(0, _tr_tot_qty - _tr_half_qty))
+                _tr_cat_pct = float(ev_tr.get("cat_sl_pct") or (28.0 if ev_tr.get("playbook_key") == "MIDCAP_150" else 25.0))
+                _tr_cat_trig = float(ev_tr.get("cat_trigger_px") or round(_tr_bp * (1.0 - _tr_cat_pct / 100.0), 2))
+                _tr_cat_lim = float(ev_tr.get("cat_limit_px") or round(_tr_cat_trig * 0.98, 2))
                 with st.container(horizontal=True):
-                    st.metric("Buy Price", f"₹{ev_tr['buy_price']:,.2f}", f"Date: {ev_tr['buy_date']}", border=True)
-                    st.metric("Latest Close", f"₹{ev_tr['current_px']:,.2f}", f"{ev_tr['unrealized_pct']:+.2f}%", border=True)
-                    st.metric("Peak Since Buy", f"₹{ev_tr['peak_high']:,.2f}", border=True)
+                    st.metric("Buy Price", f"₹{_tr_bp:,.2f}", f"Date: {ev_tr.get('buy_date', '')}", border=True)
+                    st.metric("Latest Close", f"₹{float(ev_tr.get('current_px') or _tr_bp):,.2f}", f"{float(ev_tr.get('unrealized_pct') or 0.0):+.2f}%", border=True)
+                    st.metric("Peak Since Buy", f"₹{float(ev_tr.get('peak_high') or _tr_bp):,.2f}", border=True)
                     if not ev_tr.get("half_booked"):
-                        st.metric(f"Step 1 Target (+{_tr_s1:.0f}%)", f"₹{ev_tr['step1_target_px']:,.2f}", f"GTT Sell {ev_tr['half_qty']} sh", border=True)
-                        st.metric("Initial SL (Fri Close)", f"< ₹{ev_tr['active_sl']:,.2f}", "NOT broker intraday", border=True)
+                        st.metric(f"Step 1 Target (+{_tr_s1:.0f}%)", f"₹{float(ev_tr.get('step1_target_px') or 0.0):,.2f}", f"GTT Sell {_tr_half_qty} sh", border=True)
+                        st.metric("Initial SL (Fri Close)", f"< ₹{float(ev_tr.get('active_sl') or 0.0):,.2f}", "NOT broker intraday", border=True)
                         st.metric(
-                            f"Catastrophe GTT (-{ev_tr['cat_sl_pct']:.0f}%)",
-                            f"₹{ev_tr['cat_trigger_px']:,.2f}",
-                            f"Lim ₹{ev_tr['cat_limit_px']:,.2f} · {ev_tr['total_qty']} sh",
+                            f"Catastrophe GTT (-{_tr_cat_pct:.0f}%)",
+                            f"₹{_tr_cat_trig:,.2f}",
+                            f"Lim ₹{_tr_cat_lim:,.2f} · {_tr_tot_qty} sh",
                             delta_color="off",
                             delta_arrow="off",
                             border=True,
                         )
                     else:
-                        st.metric("50% Booked At", f"₹{float(ev_tr.get('half_booked_price') or ev_tr['step1_target_px']):,.2f}", f"Cancel old {ev_tr['total_qty']}-sh GTT", border=True)
-                        st.metric(f"Trail SL (-{_tr_tr:.0f}% Peak)", f"< ₹{ev_tr['active_sl']:,.2f}", f"Floor ₹{ev_tr['buy_price']:,.2f} · {ev_tr['rem_qty']} sh", border=True)
-                    st.metric("Est. Post-Tax P&L", f"₹{ev_tr['est_net_inr']:+,.0f}", f"{ev_tr['post_tax_pct']:+.2f}%", border=True)
+                        st.metric("50% Booked At", f"₹{float(ev_tr.get('half_booked_price') or ev_tr.get('step1_target_px') or 0.0):,.2f}", f"Cancel old {_tr_tot_qty}-sh GTT", border=True)
+                        st.metric(f"Trail SL (-{_tr_tr:.0f}% Peak)", f"< ₹{float(ev_tr.get('active_sl') or _tr_bp):,.2f}", f"Floor ₹{_tr_bp:,.2f} · {_tr_rem_qty} sh", border=True)
+                    st.metric("Est. Post-Tax P&L", f"₹{float(ev_tr.get('est_net_inr') or 0.0):+,.0f}", f"{float(ev_tr.get('post_tax_pct') or 0.0):+.2f}%", border=True)
 
                 if ev_tr.get("cat_gtt_status") == "CANCEL_OR_HALVE":
                     st.warning(f"**Broker GTT Action Required:** {ev_tr['cat_gtt_guide']}")
