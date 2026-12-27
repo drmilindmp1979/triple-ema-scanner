@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -111,19 +111,43 @@ def _canonical_sector(industry: str) -> str:
     return INDUSTRY_TO_SECTOR_INDEX.get(ind, ind)
 
 
-def load_trades(path: Path = TRADES_FILE) -> list[dict[str, Any]]:
+class TradesFileCorruptedError(RuntimeError):
+    """Raised when my_trades.json exists but cannot be parsed cleanly (blocks destructive overwrites)."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _load_raw_trades(path: Path = TRADES_FILE) -> list[dict[str, Any]]:
     if not path.exists():
         return []
+    raw_text = path.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        raise TradesFileCorruptedError(f"{path.name} exists but is empty/truncated. Refusing to overwrite trade history.")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+        data = json.loads(raw_text)
+    except Exception as exc:
+        raise TradesFileCorruptedError(f"{path.name} contains invalid JSON ({exc}). Fix or restore from GitHub before saving.") from exc
+    if not isinstance(data, list):
+        raise TradesFileCorruptedError(f"{path.name} must contain a JSON list, got {type(data).__name__}.")
+    return data
+
+
+def load_trades(path: Path = TRADES_FILE, include_deleted: bool = False) -> list[dict[str, Any]]:
+    data = _load_raw_trades(path)
+    if include_deleted:
+        return data
+    return [t for t in data if not (isinstance(t, dict) and t.get("deleted"))]
 
 
 def save_trades(trades: list[dict[str, Any]], path: Path = TRADES_FILE) -> None:
+    if path.exists():
+        _load_raw_trades(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(trades, indent=2), encoding="utf-8")
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(trades, indent=2), encoding="utf-8")
+    tmp_path.replace(path)
     if path.resolve() == TRADES_FILE.resolve() and is_github_sync_enabled():
         push_json_to_github("data/my_trades.json", trades, commit_msg="Sync Habit D trades from app")
 
@@ -145,7 +169,7 @@ def add_trade(
     idle_vehicle: str | None = None,
     path: Path = TRADES_FILE,
 ) -> dict[str, Any]:
-    trades = load_trades(path)
+    trades = load_trades(path, include_deleted=True)
     sym_u = symbol.strip().upper()
     if not industry and asset_type == "STOCK":
         industry = _build_symbol_industry_map().get(sym_u, "")
@@ -177,6 +201,7 @@ def add_trade(
         "exit_price": None,
         "exit_date": None,
         "notes": notes.strip(),
+        "updated_at": _utc_now_iso(),
     }
     trades.append(trade)
     save_trades(trades, path)
@@ -190,9 +215,9 @@ def mark_half_booked(
     booked_date: str | None = None,
     path: Path = TRADES_FILE,
 ) -> bool:
-    trades = load_trades(path)
+    trades = load_trades(path, include_deleted=True)
     for t in trades:
-        if t.get("id") == trade_id:
+        if t.get("id") == trade_id and not t.get("deleted"):
             s1 = float(t.get("step1_pct") or HABIT_D_STEP1_PCT)
             t["half_booked"] = True
             t["half_booked_price"] = (
@@ -201,6 +226,7 @@ def mark_half_booked(
                 else round(t["buy_price"] * (1.0 + s1 / 100.0), 2)
             )
             t["half_booked_date"] = booked_date or date.today().isoformat()
+            t["updated_at"] = _utc_now_iso()
             save_trades(trades, path)
             return True
     return False
@@ -213,23 +239,32 @@ def close_trade(
     exit_date: str | None = None,
     path: Path = TRADES_FILE,
 ) -> bool:
-    trades = load_trades(path)
+    trades = load_trades(path, include_deleted=True)
     for t in trades:
-        if t.get("id") == trade_id:
+        if t.get("id") == trade_id and not t.get("deleted"):
             t["status"] = "CLOSED"
             t["exit_price"] = round(float(exit_price), 2)
             t["exit_date"] = exit_date or date.today().isoformat()
+            t["updated_at"] = _utc_now_iso()
             save_trades(trades, path)
             return True
     return False
 
 
 def delete_trade(trade_id: str, path: Path = TRADES_FILE) -> bool:
-    trades = load_trades(path)
-    new_trades = [t for t in trades if t.get("id") != trade_id]
-    if len(new_trades) == len(trades):
+    trades = load_trades(path, include_deleted=True)
+    now_iso = _utc_now_iso()
+    found = False
+    for t in trades:
+        if t.get("id") == trade_id and not t.get("deleted"):
+            t["deleted"] = True
+            t["deleted_at"] = now_iso
+            t["updated_at"] = now_iso
+            found = True
+            break
+    if not found:
         return False
-    save_trades(new_trades, path)
+    save_trades(trades, path)
     return True
 
 
@@ -249,7 +284,7 @@ def load_trade_weekly_df(symbol: str, asset_type: str = "STOCK") -> pd.DataFrame
 
 
 def evaluate_habit_d_trade(trade: dict[str, Any], weekly_df: pd.DataFrame) -> dict[str, Any]:
-    """Evaluate a tracked trade under its locked playbook (N50/Next50: +12%/-15% | Midcap 150: +15%/-20%)."""
+    """Evaluate a tracked trade under its locked playbook (N50/Next50: +12%/-15% | Midcap 150: +13%/-20%)."""
     entry = float(trade["buy_price"])
     init_sl = float(trade["initial_sl"])
     buy_ts = pd.Timestamp(trade["buy_date"])
@@ -352,6 +387,10 @@ def evaluate_habit_d_trade(trade: dict[str, Any], weekly_df: pd.DataFrame) -> di
     days_held = max(0, int((latest_ts - buy_ts).days))
     weeks_held = days_held // 7
 
+    is_stale_week = bool(weekly_df.attrs.get("is_stale_final_week", False))
+    stale_last_d = weekly_df.attrs.get("last_daily_date")
+    stale_exp_d = weekly_df.attrs.get("effective_week_close_date")
+
     entry_week_fri = buy_ts + pd.offsets.Week(weekday=4)
     if buy_ts.weekday() == 4:
         entry_week_fri = buy_ts
@@ -426,6 +465,14 @@ def evaluate_habit_d_trade(trade: dict[str, Any], weekly_df: pd.DataFrame) -> di
             next_instr = (
                 f"Risk-free 2nd half! Peak: {peak_high:,.2f} | Weekly-close Trail SL (-{trail_pct:.0f}% from peak, floor {entry:,.2f}): {trail_sl:,.2f} | Tax: {tax_tier}."
             )
+
+    if is_stale_week:
+        action_status = "STALE DATA — CHECK CHART"
+        status_tone = "orange"
+        next_instr = (
+            f"Latest price ({stale_last_d}) is behind expected week close ({stale_exp_d}). "
+            f"Refresh data or verify weekly close < {active_sl:,.2f} on your chart."
+        )
 
     cat_gtt_status = "CANCEL_OR_HALVE" if trade.get("half_booked") else "ACTIVE_100"
     if not trade.get("half_booked"):

@@ -38,7 +38,7 @@ from config import (
     get_strategy_profile,
 )
 import data_manager as _dm_mod
-if not hasattr(_dm_mod, "get_current_week_holiday_notice") or not hasattr(_dm_mod, "fetch_upcoming_earnings_info"):
+if not hasattr(_dm_mod, "get_holiday_source_status") or not hasattr(_dm_mod, "fetch_upcoming_earnings_info"):
     importlib.reload(_dm_mod)
 from data_manager import (
     fetch_all_nse_indices_catalog,
@@ -46,6 +46,7 @@ from data_manager import (
     fetch_upcoming_earnings_info,
     get_cache_stats,
     get_current_week_holiday_notice,
+    get_holiday_source_status,
     get_recent_ipos,
     load_watchlist,
     save_custom_constituent_csv,
@@ -62,6 +63,7 @@ import trade_tracker as _tt_mod
 if "cat_gtt_status" not in inspect.getsource(_tt_mod.evaluate_habit_d_trade):
     importlib.reload(_tt_mod)
 from trade_tracker import (
+    TradesFileCorruptedError,
     add_trade,
     allocate_sniper_slots,
     close_trade,
@@ -73,6 +75,17 @@ from trade_tracker import (
     mark_half_booked,
     save_portfolio_budget,
 )
+
+
+def _safe_load_trades_ui() -> list[dict[str, Any]]:
+    try:
+        data = load_trades()
+        st.session_state["trades_file_corrupted"] = False
+        return data
+    except TradesFileCorruptedError as exc:
+        st.session_state["trades_file_corrupted"] = True
+        st.error(f"Trade file error: {exc} Position sizing is paused—use 'Pull from GitHub' in Tab 5 or repair data/my_trades.json.")
+        return []
 import alerts as _al_mod
 if "cat_trigger_px" not in inspect.getsource(_al_mod.compute_order_execution_ticket):
     importlib.reload(_al_mod)
@@ -993,12 +1006,12 @@ def _render_alerts_table(
   * **`HOLD / TRAIL`:** Trend-holding `50W` touch or mixed/flat stack without a strong dip-buy edge.
   * **`PARTIAL` / `FULL PROFIT BOOK`:** Driven by the **50W Climax Radar** (`+25%` to `+42%+` stretch + RSI/wick climax) or overhead resistance.
 * **Three Clear Numbers on Every Row:**
-  * **`10Y Rule Win %`:** Audited 10-year Hit-`+12%` rate (`64.4%` on NIFTY 50, `67.3%` on Next 50, `65.7%` combined; `~78–80%` in post-COVID 2021–26 cycles).
+  * **`10Y Rule Win %`:** Knowable-live First-Touch Hit-`+12%`/`+13%` rate w/ Catastrophe GTT (`64.5%` Clean / `65.1%` Surv on NIFTY 50+Next 50; `61.3%` Clean / `61.9%` Surv on Midcap 150). *(Earlier episode-only backtest: `65.7%` Large-Cap, `68.8%` Midcap 150.)*
   * **`Setup Score` (0–100%):** Today's overall setup quality (`35` Layer-1 Trend + `25` Candle/R:R + `25` Guards [RSI, Vol/Delivery, vs NIFTY] + `15` Past Rebounds).
   * **`Past Rebound %`:** This single stock's own win rate across its last 3–5 EMA touches.
-* **Two Auto-Locked Strategy Playbooks (Switched Automatically by Universe Dropdown):**
-  * **Playbook A — `NIFTY 50 / NIFTY NEXT 50 / Combined` (`NIFTYBEES`, `Pool ÷ 4` = `25%`):** Proximity `±2.0%`, Swing `≥10.0%`, book `50%` at `+12%` and trail `50%` at `-15%` from peak (`16.84%` audited 10Y post-tax XIRR w/ April FY tax + ETF cost; `17.25%` NAV; `18.21%` survivorship-aware).
-  * **Playbook B — `NIFTY MIDCAP 150` (`MID150BEES`, `Pool ÷ 5` = `20%`):** Proximity `±3.0%`, Swing `≥18.0%`, book `50%` at `+13%` and trail `50%` at `-20%` from peak (`70.7%` Clean / `68.7%` Surv 10Y Hit-`+13%`, `25.13%` Clean / `24.25%–24.62%` Surv 10Y post-tax XIRR).
+* **Two Auto-Locked Strategy Playbooks (Switched Automatically by Universe Dropdown — First-Touch-of-Cycle Sniper Only):**
+  * **Playbook A — `NIFTY 50 / NIFTY NEXT 50 / Combined` (`NIFTYBEES`, `Pool ÷ 4` = `25%`):** Proximity `±2.0%`, Swing `≥10.0%`, book `50%` at `+12%` and trail `50%` at `-15%` from peak. **Live expectation:** `16.3%` Clean / `17.5%` Surv 10Y post-tax XIRR w/ `-25%` Catastrophe GTT & `0.24%` ETF cost (comparable to HDFC Flexi Cap `16.36%`).
+  * **Playbook B — `NIFTY MIDCAP 150` (`MID150BEES`, `Pool ÷ 5` = `20%`):** Proximity `±3.0%`, Swing `≥18.0%`, book `50%` at `+13%` and trail `50%` at `-20%` from peak. **Live expectation:** `21.7%` Surv / `22.8%` Clean 10Y post-tax XIRR w/ `-28%` Catastrophe GTT & `0.24%` ETF cost (higher XIRR in backtest; not higher on every measure — 10Y survivorship lump-sum CAGR ~`18.9%` vs Edelweiss Mid Cap `19.02%`).
 * **Initial Stop-Loss (Identical Across Both Systems):** Automatically set per stock as `min(EMA × 0.965, max(EMA - 1×ATR_14, Touch_Low × 0.99))` and checked **strictly on completed Friday Weekly Closes**—never intra-week wicks.
 """
         )
@@ -1266,17 +1279,36 @@ with tab_scan:
             _scan_prof = get_strategy_profile(scan_res["universe"])
             _scan_pb_key = str(_scan_prof["key"])
             _cur_budget = load_portfolio_budget(playbook_key=_scan_pb_key)
-            _all_trades = load_trades()
-            alerts, slot_summary = allocate_sniper_slots(
-                scan_res["alerts"],
-                open_trades=_all_trades,
-                total_pool_inr=float(_cur_budget["total_pool_inr"]),
-                universe_name=scan_res["universe"],
-                divisor=int(_scan_prof["pool_divisor"]),
-                sniper_only=True,
-                compound_realized_pnl=True,
-                playbook_key=_scan_pb_key,
-            )
+            _all_trades = _safe_load_trades_ui()
+            if st.session_state.get("trades_file_corrupted"):
+                alerts = scan_res["alerts"]
+                slot_summary = {
+                    "pool_divisor": int(_scan_prof["pool_divisor"]),
+                    "effective_pool_inr": 0.0,
+                    "realized_pnl_inr": 0.0,
+                    "held_sectors": [],
+                    "idle_vehicle": str(_scan_prof["idle_vehicle"]),
+                    "full_slots_free": 0,
+                    "trade_size_inr": 0.0,
+                    "available_cash_inr": 0.0,
+                    "deployed_inr": 0.0,
+                    "open_count": 0,
+                }
+                for _a in alerts:
+                    _a["slot_decision"] = "BLOCKED (Corrupt my_trades.json)"
+                    _a["allocated_inr"] = 0.0
+                st.warning("Position sizing is paused because `data/my_trades.json` is damaged. Restore it in Tab 5 before sizing new buys.")
+            else:
+                alerts, slot_summary = allocate_sniper_slots(
+                    scan_res["alerts"],
+                    open_trades=_all_trades,
+                    total_pool_inr=float(_cur_budget["total_pool_inr"]),
+                    universe_name=scan_res["universe"],
+                    divisor=int(_scan_prof["pool_divisor"]),
+                    sniper_only=True,
+                    compound_realized_pnl=True,
+                    playbook_key=_scan_pb_key,
+                )
             st.session_state["scan_result"]["alerts"] = alerts
             _sniper_matches = [a for a in alerts if a.get("is_sniper") and a.get("verdict") in {"CONFIRMED BUY", "LIVE WATCH"}]
             _idle_lbl = slot_summary.get("idle_vehicle", "NIFTYBEES")
@@ -1287,18 +1319,30 @@ with tab_scan:
                 f"Pool **₹{slot_summary['effective_pool_inr']:,.0f}**{pnl_part} · "
                 f"Held Sectors: **{held_sec_txt}** · {scan_res['source_note']}"
             )
+            _hol_fb, _hol_msg = get_holiday_source_status()
+            if _hol_fb:
+                st.warning(_hol_msg)
+            _stale_cnt = int(scan_res.get("stale_count") or 0)
+            if _stale_cnt > 0:
+                _stale_preview = ", ".join((scan_res.get("stale_symbols") or [])[:8])
+                _more = f" (+{_stale_cnt - 8} more)" if _stale_cnt > 8 else ""
+                st.warning(f"Stale data guard: {_stale_cnt} symbol(s) skipped because the final week's closing bar hasn't arrived yet ({_stale_preview}{_more}).")
             with st.container(horizontal=True):
                 st.metric("Stocks Scanned", scan_res["total_scanned"], f"{len(alerts)} zone alerts", delta_color="off", delta_arrow="off", border=True)
                 st.metric("Sniper Confirmed Buys", len(_sniper_matches), f"+{_scan_prof['step1_pct']:.0f}% / -{_scan_prof['trail_pct']:.0f}% rules", delta_color="off", delta_arrow="off", border=True)
-                st.metric("Free Cash Slots", slot_summary["full_slots_free"], f"₹{slot_summary['trade_size_inr']:,.0f} / slot", delta_color="off", delta_arrow="off", border=True)
-                st.metric(
-                    f"Idle in {_idle_lbl}",
-                    f"₹{slot_summary['available_cash_inr']:,.0f}",
-                    f"{slot_summary['open_count']} open · ₹{slot_summary['deployed_inr']:,.0f} risk",
-                    delta_color="off",
-                    delta_arrow="off",
-                    border=True,
-                )
+                if st.session_state.get("trades_file_corrupted"):
+                    st.metric("Free Cash Slots", "PAUSED", "Corrupt my_trades.json", delta_color="off", delta_arrow="off", border=True)
+                    st.metric(f"Idle in {_idle_lbl}", "PAUSED", "Restore in Tab 5", delta_color="off", delta_arrow="off", border=True)
+                else:
+                    st.metric("Free Cash Slots", slot_summary["full_slots_free"], f"₹{slot_summary['trade_size_inr']:,.0f} / slot", delta_color="off", delta_arrow="off", border=True)
+                    st.metric(
+                        f"Idle in {_idle_lbl}",
+                        f"₹{slot_summary['available_cash_inr']:,.0f}",
+                        f"{slot_summary['open_count']} open · ₹{slot_summary['deployed_inr']:,.0f} risk",
+                        delta_color="off",
+                        delta_arrow="off",
+                        border=True,
+                    )
 
             # Open Trade Exits (Initial SL / +12% or +15% Book 50% / Trailing SL) surfaced right here
             _pb_open_trades = [t for t in _all_trades if t.get("status") != "CLOSED" and str(t.get("playbook_key") or "LARGE_NEXT50") == _scan_pb_key]
@@ -1576,7 +1620,7 @@ with tab_deep:
 
                 # Habit D overlay lines from Open Tracked Trade (priority) or active Buy eval
                 hd_levels: dict[str, Any] | None = None
-                open_match = [t for t in load_trades() if t.get("status") != "CLOSED" and t.get("symbol") == dd_identifier]
+                open_match = [t for t in _safe_load_trades_ui() if t.get("status") != "CLOSED" and t.get("symbol") == dd_identifier]
                 if open_match:
                     ev_tr = evaluate_habit_d_trade(open_match[-1], wdf)
                     hd_levels = {
@@ -1706,9 +1750,9 @@ with tab_bt:
 
         bt_sniper_cnt = int(sniper_mask_df(bt_df).sum())
         _bt_win_hint = (
-            f"70.7% 10Y Hit+{_bt_target_pct:.0f}%"
+            f"61.3%–61.9% Live 1st-Touch Hit+{_bt_target_pct:.0f}% (68.8% episode-only)"
             if _bt_res_prof["key"] == "MIDCAP_150"
-            else "65.7% 10Y Hit+12%"
+            else "64.5%–65.1% Live 1st-Touch Hit+12% (65.7% episode-only)"
         )
         bt_sniper_on = st.toggle(
             f"Sniper Mode (Strict BullStack 200W + Green/Close ≥50% + RSI ≤60 + Not Trap · {_bt_win_hint}) — {bt_sniper_cnt} historical episodes",
@@ -1765,15 +1809,19 @@ with tab_bt:
 
         if not fdf.empty:
             win_rate = (fdf["mfe_pct"] >= _bt_target_pct).mean() * 100.0
-            clean_rate = ((fdf["mfe_pct"] >= 10.0) & (fdf["mae_pct"] > -7.0)).mean() * 100.0
+            path_clean_rate = (
+                (fdf["hit_10_cleanly"] == True).mean() * 100.0  # noqa: E712
+                if "hit_10_cleanly" in fdf.columns
+                else ((fdf["mfe_pct"] >= 10.0) & (fdf["mae_pct"] > -10.0)).mean() * 100.0
+            )
             med_mfe = fdf["mfe_pct"].median()
             med_mae = fdf["mae_pct"].median()
             med_wks = fdf["weeks_elapsed"].median()
 
             with st.container(horizontal=True):
                 st.metric("Episodes Matched", len(fdf), border=True)
-                st.metric(f"Rebound Win Rate (≥+{_bt_target_pct:.0f}%)", f"{win_rate:.1f}%", border=True)
-                st.metric("Clean Bounce (Dip < 7%)", f"{clean_rate:.1f}%", border=True)
+                st.metric("Path-Clean +10% (Before -10% Dip)", f"{path_clean_rate:.1f}%", border=True)
+                st.metric(f"Raw MFE Rebound (≥+{_bt_target_pct:.0f}%)", f"{win_rate:.1f}%", border=True)
                 st.metric("Median Max Gain", f"{med_mfe:+.1f}%", border=True)
                 st.metric("Median Worst Dip", f"{med_mae:+.1f}%", border=True)
                 st.metric("Median Cycle Weeks", f"{med_wks:.0f}W", border=True)
@@ -1853,41 +1901,56 @@ with tab_trades:
         )
 
     _tab_budget = load_portfolio_budget(playbook_key=_view_pb)
-    _all_trades_tmp = load_trades()
-    if _tab_pb_choice == "ALL":
-        _open_tmp = [t for t in _all_trades_tmp if t.get("status") != "CLOSED"]
+    _all_trades_tmp = _safe_load_trades_ui()
+    if st.session_state.get("trades_file_corrupted"):
+        st.error("Portfolio summary and sizing are paused because `data/my_trades.json` is damaged. Use **Pull from GitHub** in Tab 5 or repair the file.")
+        _open_tmp = []
+        _tab_slot_summary = {
+            "effective_pool_inr": 0.0,
+            "realized_pnl_inr": 0.0,
+            "trade_size_inr": 0.0,
+            "deployed_inr": 0.0,
+            "open_count": 0,
+            "available_cash_inr": 0.0,
+            "full_slots_free": 0,
+            "held_sectors": [],
+        }
     else:
-        _open_tmp = [t for t in _all_trades_tmp if t.get("status") != "CLOSED" and str(t.get("playbook_key") or "LARGE_NEXT50") == _view_pb]
-    _, _tab_slot_summary = allocate_sniper_slots(
-        [],
-        _all_trades_tmp,
-        float(_tab_budget["total_pool_inr"]),
-        divisor=_v_div,
-        sniper_only=True,
-        compound_realized_pnl=True,
-        playbook_key=_view_pb,
-    )
-
-    with st.container(border=True):
-        with st.container(horizontal=True):
-            _pnl_note = f" (Realized: ₹{_tab_slot_summary['realized_pnl_inr']:+,.0f})" if _tab_slot_summary.get("realized_pnl_inr") else f"Pool ÷ {_v_div}"
-            st.metric(f"{_v_idle} Effective Pool", f"₹{_tab_slot_summary['effective_pool_inr']:,.0f}", _pnl_note, border=True)
-            st.metric(f"Target Slot ({round(100/_v_div)}%)", f"₹{_tab_slot_summary['trade_size_inr']:,.0f}", border=True)
-            st.metric("Active Stock Risk", f"₹{_tab_slot_summary['deployed_inr']:,.0f}", f"{_tab_slot_summary['open_count']} open trade(s)", border=True)
-            st.metric(
-                f"Idle Pool ({_v_idle})",
-                f"₹{_tab_slot_summary['available_cash_inr']:,.0f}",
-                f"{_tab_slot_summary['full_slots_free']} full slot(s) ready",
-                border=True,
-            )
-        _sec_held_list = ", ".join(_tab_slot_summary["held_sectors"]) if _tab_slot_summary["held_sectors"] else "None"
-        st.caption(
-            f"**4 Slot Priority Rules ({_view_prof['label']} · `{_v_idle}`):** "
-            f"(1) Max `Pool ÷ {_v_div}` per stock — rotate profits back to `{_v_idle}` when 50% books at `+{_v_s1:.0f}%` · "
-            f"(2) Never double-buy an already open stock · "
-            f"(3) Prefer a **Fresh Sector** over already-held sectors (`{_sec_held_list}`) · "
-            f"(4) Tie-break by Setup Score + Delivery `≥50%`."
+        if _tab_pb_choice == "ALL":
+            _open_tmp = [t for t in _all_trades_tmp if t.get("status") != "CLOSED"]
+        else:
+            _open_tmp = [t for t in _all_trades_tmp if t.get("status") != "CLOSED" and str(t.get("playbook_key") or "LARGE_NEXT50") == _view_pb]
+        _, _tab_slot_summary = allocate_sniper_slots(
+            [],
+            _all_trades_tmp,
+            float(_tab_budget["total_pool_inr"]),
+            divisor=_v_div,
+            sniper_only=True,
+            compound_realized_pnl=True,
+            playbook_key=_view_pb,
         )
+
+    if not st.session_state.get("trades_file_corrupted"):
+        with st.container(border=True):
+            with st.container(horizontal=True):
+                _pnl_note = f" (Realized: ₹{_tab_slot_summary['realized_pnl_inr']:+,.0f})" if _tab_slot_summary.get("realized_pnl_inr") else f"Pool ÷ {_v_div}"
+                st.metric(f"{_v_idle} Effective Pool", f"₹{_tab_slot_summary['effective_pool_inr']:,.0f}", _pnl_note, border=True)
+                st.metric(f"Target Slot ({round(100/_v_div)}%)", f"₹{_tab_slot_summary['trade_size_inr']:,.0f}", border=True)
+                st.metric("Active Stock Risk", f"₹{_tab_slot_summary['deployed_inr']:,.0f}", f"{_tab_slot_summary['open_count']} open trade(s)", border=True)
+                st.metric(
+                    f"Idle Pool ({_v_idle})",
+                    f"₹{_tab_slot_summary['available_cash_inr']:,.0f}",
+                    f"{_tab_slot_summary['full_slots_free']} full slot(s) ready",
+                    border=True,
+                )
+            _sec_held_list = ", ".join(_tab_slot_summary["held_sectors"]) if _tab_slot_summary["held_sectors"] else "None"
+            st.caption(
+                f"**4 Slot Priority Rules ({_view_prof['label']} · `{_v_idle}`):** "
+                f"(1) Max `Pool ÷ {_v_div}` per stock — rotate profits back to `{_v_idle}` when 50% books at `+{_v_s1:.0f}%` · "
+                f"(2) Never double-buy an already open stock · "
+                f"(3) Prefer a **Fresh Sector** over already-held sectors (`{_sec_held_list}`) · "
+                f"(4) Tie-break by Setup Score + Delivery `≥50%`."
+            )
 
     with st.expander(f"+ Log a New Trade Manually ({_view_prof['label']})"):
         master_df_tr = _cached_equity_master()

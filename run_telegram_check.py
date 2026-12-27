@@ -31,9 +31,11 @@ from data_manager import (
     effective_week_close_date,
     fetch_nse_trading_holidays,
     get_current_week_holiday_notice,
+    get_holiday_source_status,
 )
 from scanner_service import scan_stock_universe
 from trade_tracker import (
+    TradesFileCorruptedError,
     allocate_sniper_slots,
     evaluate_habit_d_trade,
     load_portfolio_budget,
@@ -80,6 +82,14 @@ def _scan_playbook_sleeve(
         for a in enriched_alerts
         if a.get("is_sniper") and a.get("verdict") in {"CONFIRMED BUY", "LIVE WATCH"}
     ]
+    stale_cnt = int(res.get("stale_count") or 0)
+    if stale_cnt > 0:
+        stale_preview = ", ".join((res.get("stale_symbols") or [])[:6])
+        warn_txt = f"⚠️ STALE DATA ({universe_name}): {stale_cnt} symbol(s) skipped — final week bar missing ({stale_preview})."
+        print(warn_txt)
+        if settings.get("telegram_bot_token") and settings.get("telegram_chat_id"):
+            send_telegram_alerts(f"{universe_name} DATA WARNING: {stale_cnt} stale symbol(s) ({stale_preview})", [], settings)
+
     if not sniper_buys and not send_empty:
         print(f"[{universe_name}] 0 Sniper setups today — idle cash stays in {idle_sym}.")
         return
@@ -142,13 +152,26 @@ def main() -> None:
     if not has_tg and not has_em:
         raise SystemExit("Please save Telegram Bot Token + Chat ID or Email SMTP credentials in Tab 5 (Settings) first.")
 
+    hol_fb, hol_msg = get_holiday_source_status()
+    if hol_fb:
+        print(f"[HOLIDAY WARNING] {hol_msg}")
+        if has_tg:
+            send_telegram_alerts(f"⚠️ NSE HOLIDAY WARNING: {hol_msg}", [], settings)
+
     etf_prices = {
         "NIFTYBEES": fetch_etf_live_price("NIFTYBEES"),
         "MID150BEES": fetch_etf_live_price("MID150BEES"),
     }
     print(f"Live ETF quotes: NIFTYBEES={etf_prices['NIFTYBEES']}, MID150BEES={etf_prices['MID150BEES']}")
 
-    all_trades = load_trades()
+    try:
+        all_trades = load_trades()
+    except TradesFileCorruptedError as exc:
+        err_msg = f"🚨 CORRUPT TRADE FILE: {exc} Position sizing & Habit D checks halted."
+        print(err_msg)
+        if has_tg:
+            send_telegram_alerts(err_msg, [], settings)
+        return
     open_trades = [t for t in all_trades if t.get("status") != "CLOSED"]
 
     universes = []
@@ -170,7 +193,7 @@ def main() -> None:
 
     if open_trades:
         evals = [evaluate_habit_d_trade(t, load_trade_weekly_df(t["symbol"], t.get("asset_type", "STOCK"))) for t in open_trades]
-        actionable = [e for e in evals if any(k in e["action_status"] for k in ("BOOK 50%", "EXIT", "WATCH FRIDAY"))]
+        actionable = [e for e in evals if any(k in e["action_status"] for k in ("BOOK 50%", "EXIT", "WATCH FRIDAY", "STALE DATA"))]
         to_send = evals if (args.always_send_trades or actionable) else []
         if to_send and has_tg:
             ok, msg = send_habit_d_telegram_alerts(to_send, settings)

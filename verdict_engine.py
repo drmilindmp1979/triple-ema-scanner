@@ -193,6 +193,10 @@ def score_ema_touch_setup(
     is_bearish_regime: bool,
     universe_name: str = "NIFTY 50",
     step1_pct: float = HABIT_D_STEP1_PCT,
+    is_first_touch_of_cycle: bool = True,
+    episode_week_num: int = 1,
+    episode_start_date: str | None = None,
+    min_swing_away_pct: float = 10.0,
 ) -> dict[str, Any]:
     """Shared 5-pillar scorer and verdict rules used by both live scanner and historical backtest."""
     atr_stop = ema_val - (1.0 * atr_14) if atr_14 else ema_val * (1.0 - INVALIDATION_BUFFER_PCT / 100.0)
@@ -355,6 +359,8 @@ def score_ema_touch_setup(
         or (rsi_val is not None and rsi_val < 28.0 and not (is_green or (lower_wick >= 0.30 and close_pos >= 0.50)))
     ):
         verdict = "AVOID / BREAKDOWN RISK"
+    elif best_ema == 200 and not is_first_touch_of_cycle:
+        verdict = "HOLD / TRAIL"
     elif bar_is_live and not prior_closed_in_zone:
         verdict = "LIVE WATCH"
     elif is_200w_sniper and (rsi_val is None or rsi_val <= 60.0):
@@ -387,7 +393,14 @@ def score_ema_touch_setup(
     else:
         verdict = "HOLD / TRAIL"
 
-    if verdict == "CONFIRMED BUY":
+    if best_ema == 200 and not is_first_touch_of_cycle and verdict == "HOLD / TRAIL":
+        ep_dt = f" started {episode_start_date}" if episode_start_date else ""
+        profit_guidance = f"Wait for ≥{min_swing_away_pct:.0f}% swing reset above 200W EMA before a new Sniper entry."
+        why_verdict_text = (
+            f"Repeat 200W touch (Week {episode_week_num} of active cycle{ep_dt}) — skipped by First-Touch Sniper rule "
+            f"to avoid choppy multi-week consolidations."
+        )
+    elif verdict == "CONFIRMED BUY":
         profit_guidance = f"Target ~{target_px:,.2f} (+{upside_pct:.1f}%); trim partial if price stretches +25% above 50W EMA."
         deliv_note = f" | {deliv_pct:.0f}% delivery" if deliv_pct is not None else ""
         caution_rr = f" (note tight R:R {rr_ratio:.1f}:1)" if poor_rr else ""
@@ -602,10 +615,10 @@ def lookup_rule_backtest_accuracy(
     is_a_50 = (ema_stack == "BULLISH_STACK") and (ema_period == 50) and (ema_slope > 0.0)
 
     if is_midcap:
-        ref = "Mid150 10Y Hit+13%" if "150" in u else "Ref: Mid150 10Y"
         if is_sniper:
-            pct = 70.7
-        elif ema_period == 200 and ema_slope > 0.0:
+            return 61.3, "61.3% (Mid150 Live 1st-Touch)"
+        ref = "Mid150 10Y Hit+13%" if "150" in u else "Ref: Mid150 10Y"
+        if ema_period == 200 and ema_slope > 0.0:
             pct = 60.8
         elif is_a_plus and ema_period == 100:
             pct = 57.8
@@ -614,10 +627,10 @@ def lookup_rule_backtest_accuracy(
         return pct, f"{pct:.1f}% ({ref})"
 
     if is_next_or_mid:
-        ref = "Next50 10Y Hit+12%" if "NEXT 50" in u else "Ref: Next50 10Y"
         if is_sniper:
-            pct = 67.3
-        elif ema_period == 200 and ema_slope > 0.0:
+            return 64.5, "64.5% (N50+Next50 Live 1st-Touch)"
+        ref = "Next50 10Y Hit+12%" if "NEXT 50" in u else "Ref: Next50 10Y"
+        if ema_period == 200 and ema_slope > 0.0:
             pct = 63.1
         elif is_a_plus and ema_period == 100:
             pct = 54.9
@@ -627,10 +640,10 @@ def lookup_rule_backtest_accuracy(
             pct = 57.8
         return pct, f"{pct:.1f}% ({ref})"
 
-    ref = "N50 10Y Hit+12%" if is_n50 else "Ref: N50 10Y"
     if is_sniper:
-        pct = 64.4
-    elif is_a_plus and ema_period == 200:
+        return 64.5, "64.5% (N50+Next50 Live 1st-Touch)"
+    ref = "N50 10Y Hit+12%" if is_n50 else "Ref: N50 10Y"
+    if is_a_plus and ema_period == 200:
         pct = 64.4
     elif is_a_plus and ema_period == 100:
         pct = 60.0
@@ -665,6 +678,8 @@ def evaluate_asset(
     Returns a rich alert dict if triggered, or None if not in any active alert zone.
     """
     if weekly_df is None or weekly_df.empty:
+        return None
+    if bool(weekly_df.attrs.get("is_stale_final_week", False)):
         return None
 
     eligible_emas: list[int] = meta.get("eligible_emas", [])
@@ -799,6 +814,40 @@ def evaluate_asset(
     last_5: list[TouchEpisode] = ep_res.get("last_5_episodes", last_3)
     all_completed: list[TouchEpisode] = ep_res["completed_episodes"]
     fatigue_3y: int = ep_res["touch_fatigue_3y"]
+    active_ep = ep_res.get("active_episode")
+    eval_date_str = eval_idx.strftime("%Y-%m-%d")
+    if bar_is_live:
+        if active_ep is None:
+            is_first_touch_of_cycle = True
+            episode_week_num = 1
+            episode_start_date = eval_date_str
+        else:
+            is_first_touch_of_cycle = False
+            episode_week_num = int(active_ep.get("weeks_in_zone", 1)) + 1
+            episode_start_date = active_ep.get("start_date")
+    else:
+        if active_ep is None:
+            # Closed bar touched EMA band, yet active_episode is None -> bar completed prior episode's separation
+            bar_touches_band = bool(
+                best_ema == 200 and is_bar_touching_ema(low_px, high_px, close_px, ema_val, zone_pct=zone_pct)[0]
+            )
+            if bar_touches_band:
+                is_first_touch_of_cycle = False
+                last_ep = all_completed[-1] if all_completed else None
+                episode_week_num = int(last_ep.weeks_elapsed) if last_ep else 2
+                episode_start_date = last_ep.touch_date if last_ep else eval_date_str
+            else:
+                is_first_touch_of_cycle = True
+                episode_week_num = 1
+                episode_start_date = eval_date_str
+        elif active_ep.get("start_date") == eval_date_str:
+            is_first_touch_of_cycle = True
+            episode_week_num = 1
+            episode_start_date = eval_date_str
+        else:
+            is_first_touch_of_cycle = False
+            episode_week_num = int(active_ep.get("weeks_in_zone", 2))
+            episode_start_date = active_ep.get("start_date")
     approaching_from_below = (ema_slope < -0.3 and best_dist_pct <= 0) or ema_stack in {"BEARISH_STACK", "PARTIAL_BEARISH"}
     divergence = detect_rsi_divergence(
         close_px,
@@ -951,6 +1000,10 @@ def evaluate_asset(
             is_bearish_regime=bool(nifty_regime and nifty_regime.get("regime") == "BEARISH"),
             universe_name=universe_name,
             step1_pct=step1_pct,
+            is_first_touch_of_cycle=is_first_touch_of_cycle,
+            episode_week_num=episode_week_num,
+            episode_start_date=episode_start_date,
+            min_swing_away_pct=min_swing_away_pct,
         )
         conviction = scored["conviction"]
         score_breakdown = scored["score_breakdown"]
@@ -1046,6 +1099,7 @@ def evaluate_asset(
         rs_label=rs_label,
         radar=trigger_radar,
         rsi_14=rsi_val,
+        is_first_touch_of_cycle=is_first_touch_of_cycle,
     )
     rule_bt_pct, rule_bt_label = lookup_rule_backtest_accuracy(
         universe_name,
@@ -1067,6 +1121,9 @@ def evaluate_asset(
         "name": display_name,
         "asset_type": asset_type,
         "eval_date": eval_idx.strftime("%Y-%m-%d"),
+        "is_first_touch_of_cycle": is_first_touch_of_cycle,
+        "episode_week_num": episode_week_num,
+        "episode_start_date": episode_start_date,
         "signal_status": signal_status,
         "radar": trigger_radar,
         "pattern_tier": pattern_tier,
@@ -1153,10 +1210,13 @@ def is_sniper_setup_fields(
     rs_label: str | None = None,
     radar: str | None = None,
     rsi_14: float | None = None,
+    is_first_touch_of_cycle: bool = True,
 ) -> bool:
     """Return True when a setup matches Strict Bullish Stack 200W Sniper Mode:
-    50W > 100W > 200W (BULLISH_STACK) + Rising 200W EMA + Green/Close >= 50% + RSI <= 60 + Not VALUE TRAP.
+    First-touch of cycle + 50W > 100W > 200W (BULLISH_STACK) + Rising 200W EMA + Green/Close >= 50% + RSI <= 60 + Not VALUE TRAP.
     """
+    if not is_first_touch_of_cycle:
+        return False
     if radar == "PROFIT_EXTENSION":
         return False
     if rs_label == "VALUE TRAP":

@@ -962,10 +962,14 @@ def build_weekly_bars(
     today_d = now.date()
     market_closed_today = (now.hour, now.minute) >= (15, 30)
 
+    last_daily_d = df.index[-1].date()
     last_week_fri = weekly.index[-1].date()
     holidays = fetch_nse_trading_holidays(force_refresh=False)
     eff_close_d, _ = effective_week_close_date(last_week_fri, holidays)
-    is_live_week = (today_d < eff_close_d) or (today_d == eff_close_d and not market_closed_today)
+    wall_past_close = (today_d > eff_close_d) or (today_d == eff_close_d and market_closed_today)
+    has_final_day_data = last_daily_d >= eff_close_d
+    is_stale_final_week = bool(wall_past_close and not has_final_day_data)
+    is_live_week = (not wall_past_close) or is_stale_final_week
 
     weekly["IsClosed"] = True
     if is_live_week:
@@ -977,7 +981,42 @@ def build_weekly_bars(
     else:
         pace_ratio = 1.0
 
+    weekly.attrs["last_daily_date"] = last_daily_d.isoformat()
+    weekly.attrs["effective_week_close_date"] = eff_close_d.isoformat()
+    weekly.attrs["is_stale_final_week"] = is_stale_final_week
     return weekly, is_live_week, pace_ratio
+
+
+def _easter_sunday(year: int) -> date:
+    """Compute Gregorian Easter Sunday for any year (Meeus/Jones/Butcher algorithm)."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _dynamic_fallback_holidays_for_year(year: int) -> dict[date, str]:
+    """Generate guaranteed fixed Indian national holidays + Good Friday for any future year."""
+    good_friday = _easter_sunday(year) - timedelta(days=2)
+    return {
+        date(year, 1, 26): "Republic Day",
+        good_friday: "Good Friday",
+        date(year, 5, 1): "Maharashtra Day",
+        date(year, 8, 15): "Independence Day",
+        date(year, 10, 2): "Mahatma Gandhi Jayanti",
+        date(year, 12, 25): "Christmas",
+    }
 
 
 _FALLBACK_NSE_HOLIDAYS: dict[date, str] = {
@@ -986,31 +1025,55 @@ _FALLBACK_NSE_HOLIDAYS: dict[date, str] = {
     date(2026, 6, 26): "Muharram",
     date(2026, 10, 2): "Mahatma Gandhi Jayanti",
     date(2026, 12, 25): "Christmas",
+    date(2027, 1, 26): "Republic Day",
+    date(2027, 3, 26): "Good Friday",
+    date(2027, 5, 1): "Maharashtra Day",
+    date(2027, 10, 2): "Mahatma Gandhi Jayanti",
+    date(2027, 12, 25): "Christmas",
 }
-_HOLIDAY_CACHE: tuple[float, dict[date, str]] | None = None
+_HOLIDAY_CACHE: tuple[float, dict[date, str], bool] | None = None
+
+
+def get_holiday_source_status() -> tuple[bool, str]:
+    """Return (using_fallback, status_note) for the active NSE trading holiday calendar."""
+    if _HOLIDAY_CACHE is not None and _HOLIDAY_CACHE[2]:
+        return (
+            True,
+            "Using offline fallback NSE holiday calendar (movable holidays like Holi/Diwali/Eid may be missing if NSE API is unreachable).",
+        )
+    return False, "Live/cached NSE Capital Market holiday calendar active."
 
 
 def fetch_nse_trading_holidays(force_refresh: bool = False, max_age_hours: float = 168.0) -> dict[date, str]:
-    """Fetch and cache NSE Capital Market (CM) equity trading holidays."""
+    """Fetch and cache NSE Capital Market (CM) equity trading holidays dynamically across years."""
     global _HOLIDAY_CACHE
     now_ts = time.time()
+    cur_year = datetime.now(IST).year
     if not force_refresh and _HOLIDAY_CACHE is not None and (now_ts - _HOLIDAY_CACHE[0]) <= 21600.0:
-        return dict(_HOLIDAY_CACHE[1])
+        cached_map = _HOLIDAY_CACHE[1]
+        if any(d.year >= cur_year for d in cached_map):
+            return dict(cached_map)
 
     cache_path = CONSTITUENT_CACHE_DIR / "nse_holidays_cm.json"
     out: dict[date, str] = dict(_FALLBACK_NSE_HOLIDAYS)
+    for yr in range(2026, cur_year + 2):
+        out.update(_dynamic_fallback_holidays_for_year(yr))
     loaded_fresh = False
 
     if not force_refresh and _is_fresh(cache_path, max_age_hours=max_age_hours):
         try:
             raw = json.loads(cache_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                cached_dates = [date.fromisoformat(str(k)) for k in raw.keys()]
                 for k, v in raw.items():
                     out[date.fromisoformat(str(k))] = str(v)
-                loaded_fresh = True
+                # Auto-refresh as soon as a new calendar year starts if cache lacks that year
+                if any(d.year >= cur_year for d in cached_dates):
+                    loaded_fresh = True
         except Exception:
             loaded_fresh = False
 
+    used_fallback = not loaded_fresh
     if not loaded_fresh:
         try:
             sess = _nse_session()
@@ -1028,6 +1091,7 @@ def fetch_nse_trading_holidays(force_refresh: bool = False, max_age_hours: float
                     except Exception:
                         continue
                 if fetched:
+                    used_fallback = False
                     try:
                         cache_path.write_text(json.dumps(fetched, indent=2), encoding="utf-8")
                     except Exception:
@@ -1035,7 +1099,7 @@ def fetch_nse_trading_holidays(force_refresh: bool = False, max_age_hours: float
         except Exception:
             pass
 
-    _HOLIDAY_CACHE = (now_ts, dict(out))
+    _HOLIDAY_CACHE = (now_ts, dict(out), used_fallback)
     return out
 
 

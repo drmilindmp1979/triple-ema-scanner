@@ -155,6 +155,7 @@ def scan_stock_universe(
     is_all_nse = universe_name.upper().strip() == "ALL NSE + NEW IPOs (EQUITY_L)"
     alerts: list[dict[str, Any]] = []
     young_ipos: list[dict[str, Any]] = []
+    stale_symbols: list[str] = []
     evaluated_count = 0
 
     for _, row_meta in constituents.iterrows():
@@ -170,6 +171,8 @@ def scan_stock_universe(
         weekly, is_live, pace = build_weekly_bars(daily)
         if weekly.empty:
             continue
+        if bool(weekly.attrs.get("is_stale_final_week", False)):
+            stale_symbols.append(name)
 
         # Track Young IPOs (<50 weeks) transparently without running fake 50W EMA math
         if len(weekly) < 50:
@@ -241,6 +244,8 @@ def scan_stock_universe(
         "young_ipos": young_ipos,
         "total_scanned": len(symbols),
         "all_eval_count": evaluated_count,
+        "stale_count": len(stale_symbols),
+        "stale_symbols": stale_symbols,
         "nifty_regime": nifty_regime,
     }
 

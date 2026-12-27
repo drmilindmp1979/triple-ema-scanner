@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import requests
 from config import PORTFOLIO_CONFIG_FILE, SETTINGS_FILE, TRADES_FILE
 
 _SHA_CACHE: dict[str, str] = {}
+_BASE_HASH_CACHE: dict[str, str] = {}
 _SYNCED_REL_FILES: list[tuple[str, Path]] = [
     ("data/my_trades.json", TRADES_FILE),
     ("data/portfolio_config.json", PORTFOLIO_CONFIG_FILE),
@@ -83,13 +85,14 @@ def _fetch_remote_file(cfg: dict[str, str], rel_path: str) -> tuple[str | None, 
         text = base64.b64decode(raw_b64).decode("utf-8") if raw_b64 else ""
         if sha:
             _SHA_CACHE[rel_path] = sha
+            _BASE_HASH_CACHE[rel_path] = hashlib.sha256(text.encode("utf-8")).hexdigest()
         return text, sha, "ok"
     except Exception as exc:
         return None, None, f"GitHub GET failed: {exc}"
 
 
 def pull_json_from_github(rel_path: str, local_path: Path) -> tuple[bool, str]:
-    """Download a tracked JSON file from GitHub to local_path if present."""
+    """Download a tracked JSON file from GitHub and merge with any unsent local changes."""
     cfg = get_github_sync_config()
     if not (cfg["repo"] and cfg["token"]):
         return False, "GitHub sync not configured."
@@ -102,27 +105,104 @@ def pull_json_from_github(rel_path: str, local_path: Path) -> tuple[bool, str]:
         parsed = json.loads(text)
     except Exception as exc:
         return False, f"Invalid JSON in {rel_path}: {exc}"
+
+    merged_note = ""
+    if local_path.exists():
+        try:
+            local_parsed = json.loads(local_path.read_text(encoding="utf-8"))
+            is_trades = rel_path.endswith("my_trades.json")
+            if (is_trades and isinstance(local_parsed, list) and isinstance(parsed, list)) or (
+                not is_trades and isinstance(local_parsed, dict) and isinstance(parsed, dict)
+            ):
+                merged = _merge_json_on_conflict(rel_path, local_parsed, text)
+                if merged != parsed:
+                    parsed = merged
+                    merged_note = " (merged unsent local edits)"
+        except Exception:
+            pass
+
     local_path.parent.mkdir(parents=True, exist_ok=True)
     local_path.write_text(json.dumps(parsed, indent=2), encoding="utf-8")
-    return True, f"Synced {rel_path} from {cfg['repo']}@{cfg['branch']}."
+    return True, f"Synced {rel_path} from {cfg['repo']}@{cfg['branch']}{merged_note}."
+
+
+def _merge_json_on_conflict(rel_path: str, local_data: Any, remote_text: str | None) -> Any:
+    """Merge local and remote payloads on GitHub 409/422 conflicts so two devices don't clobber each other."""
+    if not remote_text:
+        return local_data
+    try:
+        remote_data = json.loads(remote_text)
+    except Exception:
+        return local_data
+
+    if rel_path.endswith("my_trades.json") and isinstance(local_data, list) and isinstance(remote_data, list):
+        by_id: dict[str, dict[str, Any]] = {}
+        for item in remote_data:
+            if isinstance(item, dict):
+                tid = str(item.get("id") or "")
+                if tid:
+                    by_id[tid] = dict(item)
+        for item in local_data:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or "")
+            if not tid:
+                continue
+            if tid not in by_id:
+                by_id[tid] = dict(item)
+            else:
+                rem = by_id[tid]
+                loc_ts = str(item.get("updated_at") or item.get("deleted_at") or item.get("exit_date") or item.get("buy_date") or "")
+                rem_ts = str(rem.get("updated_at") or rem.get("deleted_at") or rem.get("exit_date") or rem.get("buy_date") or "")
+                if loc_ts >= rem_ts:
+                    by_id[tid] = dict(item)
+        merged = list(by_id.values())
+        merged.sort(key=lambda t: (str(t.get("buy_date") or ""), str(t.get("symbol") or ""), str(t.get("id") or "")))
+        return merged
+
+    if rel_path.endswith("portfolio_config.json") and isinstance(local_data, dict) and isinstance(remote_data, dict):
+        merged_cfg = dict(remote_data)
+        for k, v in local_data.items():
+            if k == "profiles" and isinstance(v, dict) and isinstance(remote_data.get("profiles"), dict):
+                merged_profiles = dict(remote_data["profiles"])
+                merged_profiles.update(v)
+                merged_cfg["profiles"] = merged_profiles
+            else:
+                merged_cfg[k] = v
+        return merged_cfg
+
+    return local_data
 
 
 def push_json_to_github(rel_path: str, data: Any, commit_msg: str | None = None) -> tuple[bool, str]:
-    """Commit JSON data directly to the configured private GitHub repository."""
+    """Commit JSON data directly to the configured private GitHub repository, merging on 409/422 conflicts."""
     cfg = get_github_sync_config()
     if not (cfg["repo"] and cfg["token"]):
         return False, "GitHub sync not configured."
 
-    content_text = json.dumps(data, indent=2)
-    b64_content = base64.b64encode(content_text.encode("utf-8")).decode("ascii")
+    payload_data = data
     url = f"https://api.github.com/repos/{cfg['repo']}/contents/{rel_path}"
     sha = _SHA_CACHE.get(rel_path)
 
     for attempt in range(2):
         if sha is None or attempt == 1:
-            _, latest_sha, _ = _fetch_remote_file(cfg, rel_path)
+            prev_base_hash = _BASE_HASH_CACHE.get(rel_path)
+            remote_text, latest_sha, _ = _fetch_remote_file(cfg, rel_path)
             sha = latest_sha
+            if remote_text is not None:
+                remote_hash = hashlib.sha256(remote_text.encode("utf-8")).hexdigest()
+                if attempt == 1 or (prev_base_hash is None or remote_hash != prev_base_hash):
+                    payload_data = _merge_json_on_conflict(rel_path, payload_data, remote_text)
+                    for r_rel, local_p in _SYNCED_REL_FILES:
+                        if r_rel == rel_path:
+                            try:
+                                local_p.parent.mkdir(parents=True, exist_ok=True)
+                                local_p.write_text(json.dumps(payload_data, indent=2), encoding="utf-8")
+                            except Exception:
+                                pass
 
+        content_text = json.dumps(payload_data, indent=2)
+        b64_content = base64.b64encode(content_text.encode("utf-8")).decode("ascii")
         body: dict[str, Any] = {
             "message": commit_msg or f"Sync {rel_path} via Triple EMA Scanner",
             "content": b64_content,
@@ -137,6 +217,7 @@ def push_json_to_github(rel_path: str, data: Any, commit_msg: str | None = None)
                 new_sha = str(resp.json().get("content", {}).get("sha") or "")
                 if new_sha:
                     _SHA_CACHE[rel_path] = new_sha
+                _BASE_HASH_CACHE[rel_path] = hashlib.sha256(content_text.encode("utf-8")).hexdigest()
                 return True, f"Saved {rel_path} to GitHub ({cfg['repo']})."
             if resp.status_code in (409, 422) and attempt == 0:
                 continue
@@ -160,19 +241,29 @@ def sync_all_from_github() -> tuple[bool, str]:
 
 
 def push_all_to_github() -> tuple[bool, str]:
-    """Push current local my_trades.json and portfolio_config.json up to GitHub."""
+    """Push current local my_trades.json and portfolio_config.json up to GitHub (aborting if any file is corrupt)."""
     if not is_github_sync_enabled():
         return False, "GitHub sync not configured."
     msgs: list[str] = []
     all_ok = True
     for rel_path, local_path in _SYNCED_REL_FILES:
-        if local_path.exists():
-            try:
-                data = json.loads(local_path.read_text(encoding="utf-8"))
-            except Exception:
-                data = [] if local_path == TRADES_FILE else {}
-        else:
-            data = [] if local_path == TRADES_FILE else {}
+        is_trades = local_path.resolve() == TRADES_FILE.resolve()
+        if not local_path.exists():
+            msgs.append(f"Skipped {rel_path}: local file does not exist (refusing to overwrite remote).")
+            continue
+        try:
+            raw_text = local_path.read_text(encoding="utf-8")
+            if not raw_text.strip():
+                raise ValueError("file is empty/truncated")
+            data = json.loads(raw_text)
+            if is_trades and not isinstance(data, list):
+                raise ValueError(f"expected JSON list, got {type(data).__name__}")
+            if (not is_trades) and not isinstance(data, dict):
+                raise ValueError(f"expected JSON dict, got {type(data).__name__}")
+        except Exception as exc:
+            all_ok = False
+            msgs.append(f"Aborted {rel_path} push: local file is corrupted ({exc}).")
+            continue
         ok, msg = push_json_to_github(rel_path, data, commit_msg=f"Sync {rel_path} from app")
         all_ok = all_ok and ok
         msgs.append(msg)
