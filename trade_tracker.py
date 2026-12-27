@@ -73,13 +73,16 @@ def save_portfolio_budget(
                 existing = loaded
         except Exception:
             existing = {}
+    now_iso = _utc_now_iso()
     profiles = existing.get("profiles") if isinstance(existing.get("profiles"), dict) else {}
     profiles[playbook_key] = {
         "total_pool_inr": round(float(total_pool_inr), 0),
         "pool_divisor": div,
         "idle_vehicle": str(prof["idle_vehicle"]),
+        "updated_at": now_iso,
     }
     existing["profiles"] = profiles
+    existing["updated_at"] = now_iso
     if playbook_key == "LARGE_NEXT50":
         existing["total_pool_inr"] = round(float(total_pool_inr), 0)
         existing["pool_divisor"] = div

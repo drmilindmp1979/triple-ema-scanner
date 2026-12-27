@@ -23,6 +23,7 @@ from alerts import (
     send_email_alerts,
     send_habit_d_telegram_alerts,
     send_telegram_alerts,
+    send_telegram_text,
 )
 from cloud_sync import is_github_sync_enabled, sync_all_from_github
 from config import get_strategy_profile
@@ -88,7 +89,17 @@ def _scan_playbook_sleeve(
         warn_txt = f"⚠️ STALE DATA ({universe_name}): {stale_cnt} symbol(s) skipped — final week bar missing ({stale_preview})."
         print(warn_txt)
         if settings.get("telegram_bot_token") and settings.get("telegram_chat_id"):
-            send_telegram_alerts(f"{universe_name} DATA WARNING: {stale_cnt} stale symbol(s) ({stale_preview})", [], settings)
+            send_telegram_text(warn_txt, settings)
+
+    if not sniper_buys and stale_cnt > 0:
+        msg_inc = (
+            f"ℹ️ {universe_name}: 0 qualifying setups among fresh stocks, "
+            f"BUT {stale_cnt} symbol(s) were skipped as stale — re-check after final-week data arrives."
+        )
+        print(msg_inc)
+        if send_empty and settings.get("telegram_bot_token") and settings.get("telegram_chat_id"):
+            send_telegram_text(msg_inc, settings)
+        return
 
     if not sniper_buys and not send_empty:
         print(f"[{universe_name}] 0 Sniper setups today — idle cash stays in {idle_sym}.")
@@ -156,7 +167,7 @@ def main() -> None:
     if hol_fb:
         print(f"[HOLIDAY WARNING] {hol_msg}")
         if has_tg:
-            send_telegram_alerts(f"⚠️ NSE HOLIDAY WARNING: {hol_msg}", [], settings)
+            send_telegram_text(f"⚠️ NSE HOLIDAY WARNING: {hol_msg}", settings)
 
     etf_prices = {
         "NIFTYBEES": fetch_etf_live_price("NIFTYBEES"),
@@ -170,7 +181,7 @@ def main() -> None:
         err_msg = f"🚨 CORRUPT TRADE FILE: {exc} Position sizing & Habit D checks halted."
         print(err_msg)
         if has_tg:
-            send_telegram_alerts(err_msg, [], settings)
+            send_telegram_text(err_msg, settings)
         return
     open_trades = [t for t in all_trades if t.get("status") != "CLOSED"]
 

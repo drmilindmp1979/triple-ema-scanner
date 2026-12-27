@@ -322,6 +322,13 @@ def _post_telegram_messages(messages: list[str], settings: dict[str, Any], item_
         return False, f"Telegram request failed: {exc}"
 
 
+def send_telegram_text(text: str, settings: dict[str, Any]) -> tuple[bool, str]:
+    """Send a plain warning/status message to Telegram (without Sniper Desk '0 setups' boilerplate)."""
+    import html as _html
+
+    return _post_telegram_messages([_html.escape(str(text))], settings, 1)
+
+
 def send_telegram_alerts(
     universe_label: str,
     alerts: list[dict[str, Any]],

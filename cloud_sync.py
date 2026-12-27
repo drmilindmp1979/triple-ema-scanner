@@ -162,13 +162,33 @@ def _merge_json_on_conflict(rel_path: str, local_data: Any, remote_text: str | N
 
     if rel_path.endswith("portfolio_config.json") and isinstance(local_data, dict) and isinstance(remote_data, dict):
         merged_cfg = dict(remote_data)
-        for k, v in local_data.items():
-            if k == "profiles" and isinstance(v, dict) and isinstance(remote_data.get("profiles"), dict):
-                merged_profiles = dict(remote_data["profiles"])
-                merged_profiles.update(v)
-                merged_cfg["profiles"] = merged_profiles
-            else:
-                merged_cfg[k] = v
+        loc_top_ts = str(local_data.get("updated_at") or "")
+        rem_top_ts = str(remote_data.get("updated_at") or "")
+        # Remote wins on tie/missing timestamps (prevents stale default 10L from clobbering GitHub pool)
+        if loc_top_ts > rem_top_ts:
+            for k, v in local_data.items():
+                if k != "profiles":
+                    merged_cfg[k] = v
+        else:
+            for k, v in local_data.items():
+                if k != "profiles" and k not in remote_data:
+                    merged_cfg[k] = v
+
+        rem_profiles = remote_data.get("profiles") if isinstance(remote_data.get("profiles"), dict) else {}
+        loc_profiles = local_data.get("profiles") if isinstance(local_data.get("profiles"), dict) else {}
+        merged_profiles = {k: dict(v) if isinstance(v, dict) else v for k, v in rem_profiles.items()}
+        for pk, lv in loc_profiles.items():
+            if pk not in merged_profiles:
+                merged_profiles[pk] = dict(lv) if isinstance(lv, dict) else lv
+                continue
+            rv = merged_profiles[pk]
+            if isinstance(lv, dict) and isinstance(rv, dict):
+                l_ts = str(lv.get("updated_at") or "")
+                r_ts = str(rv.get("updated_at") or "")
+                if l_ts > r_ts:
+                    merged_profiles[pk] = dict(lv)
+        if merged_profiles:
+            merged_cfg["profiles"] = merged_profiles
         return merged_cfg
 
     return local_data
