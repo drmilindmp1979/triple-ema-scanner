@@ -14,6 +14,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from alerts import load_alert_settings
+from chart_tools import PLOTLY_PRO_CONFIG, apply_chart_overlays, render_chart_tools_bar
 from cloud_sync import is_github_sync_enabled, push_all_to_github, sync_all_from_github
 from config import ETF_DISPLAY_TO_PROXY, ETF_ROTATION_WATCHLIST, ETF_SECTOR_GROUP_MAP
 from episode_engine import find_touch_episodes
@@ -611,16 +612,18 @@ def render_etf_rotation_tab() -> None:
                 st.metric("14W RSI", f"{float(rsi_m):.1f}" if pd.notna(rsi_m) else "N/A", "Cap ≤ 60", border=True)
                 st.metric("Pace RVOL", f"{float(rvol_m):.2f}x" if pd.notna(rvol_m) else "N/A", border=True)
 
-            fig = _build_etf_3panel_chart(chart_title, chart_df, selected_ema=int(sel_ema), zone_pct=ZONE_PCT, pos_levels=pos_lvls, lookback_bars=lb_bars)
-            st.plotly_chart(
-                fig,
-                width="stretch",
-                config={
-                    "scrollZoom": True,
-                    "displayModeBar": True,
-                    "modeBarButtonsToRemove": ["lasso2d", "select2d"],
-                },
+            _etf_tv_sym = f"NSE:{proxy_tk}" if (ch_src and ch_src.startswith("ETF") and proxy_tk) else f"NSE:{sel_idx.replace(' ', '')}"
+            _etf_tools = render_chart_tools_bar(
+                f"etf_{sel_idx}_{ch_src or 'idx'}",
+                last_close=float(last_r["Close"]),
+                default_entry=(pos_lvls or {}).get("entry_px"),
+                default_target=(pos_lvls or {}).get("arm_px"),
+                default_sl=(pos_lvls or {}).get("sl_px"),
+                tv_symbol=_etf_tv_sym,
             )
+            fig = _build_etf_3panel_chart(chart_title, chart_df, selected_ema=int(sel_ema), zone_pct=ZONE_PCT, pos_levels=pos_lvls, lookback_bars=lb_bars)
+            apply_chart_overlays(fig, chart_df.tail(lb_bars), _etf_tools, row=1, col=1)
+            st.plotly_chart(fig, width="stretch", config=PLOTLY_PRO_CONFIG)
 
             # Also show quick side-by-side comparison caption if ETF has fewer weeks than Index
             if ch_src and ch_src.startswith("ETF"):

@@ -512,11 +512,13 @@ def _apply_bhavcopy_tail_patch(
     """Append any strictly newer official NSE Bhavcopy daily bars missing from Yahoo OHLCV."""
     if df is None or df.empty:
         return df, False
+    df_max = pd.Timestamp(df.index.max())
+    if patch_map is None and df_max.date() >= latest_completed_nse_session():
+        return df, False
     pmap = patch_map if patch_map is not None else _load_bhavcopy_ohlcv_patch()
     patch = pmap.get(clean_sym)
     if patch is None or patch.empty:
         return df, False
-    df_max = pd.Timestamp(df.index.max())
     newer = patch[patch.index > df_max]
     if newer.empty:
         return df, False
@@ -528,6 +530,27 @@ def _apply_bhavcopy_tail_patch(
     cols = [c for c in ("Open", "High", "Low", "Close", "Volume") if c in df.columns]
     merged = pd.concat([df, newer[cols]]).sort_index()
     return merged[~merged.index.duplicated(keep="last")], True
+
+
+def _is_cache_current_for_session(df: pd.DataFrame, cache_path: Path, max_age_hours: float) -> bool:
+    """Return True instantaneously if cache already contains the latest completed NSE session
+    while the market is closed (off-hours / weekend / holiday), else fall back to mtime age.
+    """
+    if _is_fresh(cache_path, max_age_hours=max_age_hours):
+        return True
+    if df is None or df.empty:
+        return False
+    try:
+        now_ist = datetime.now(IST)
+        # Market hours (with small post-close buffer): Mon-Fri 09:15 -> 15:50 IST
+        in_market = now_ist.weekday() < 5 and (9 * 60 + 15) <= (now_ist.hour * 60 + now_ist.minute) <= (15 * 60 + 50)
+        if not in_market:
+            last_cached_d = pd.Timestamp(df.index.max()).date()
+            if last_cached_d >= latest_completed_nse_session(now_ist):
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def fetch_stock_ohlc(
@@ -562,7 +585,7 @@ def fetch_stock_ohlc(
     if not existing_cached.empty and not force_refresh:
         if not _cache_truncated_for_years(existing_cached, years):
             cached = existing_cached
-            if _is_fresh(cache_path, max_age_hours=stale_hours):
+            if _is_cache_current_for_session(cached, cache_path, max_age_hours=stale_hours):
                 return _finalize(cached)
 
     # Try incremental update with corporate-action check on overlap
@@ -634,7 +657,7 @@ def prefetch_stocks_parallel(
                     cached = loaded_cached
             except Exception:
                 cached = pd.DataFrame()
-        if not cached.empty and not force_refresh and _is_fresh(cache_path, max_age_hours=stale_hours):
+        if not cached.empty and not force_refresh and _is_cache_current_for_session(cached, cache_path, max_age_hours=stale_hours):
             results[sym] = cached
             done += 1
             if progress_cb is not None:
@@ -858,7 +881,7 @@ def fetch_index_ohlc(
             is_sparse = not cached.empty and span_years >= 2.0 and (len(cached) / span_years) < 160
             if is_sparse or _cache_truncated_for_years(cached, years):
                 cached = pd.DataFrame()
-            elif _is_fresh(cache_path, max_age_hours=stale_hours) and not cached.empty:
+            elif _is_cache_current_for_session(cached, cache_path, max_age_hours=stale_hours) and not cached.empty:
                 return cached
         except Exception:
             cached = pd.DataFrame()

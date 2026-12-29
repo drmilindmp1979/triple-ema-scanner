@@ -77,6 +77,7 @@ from trade_tracker import (
     save_portfolio_budget,
     validate_trade_record,
 )
+from chart_tools import PLOTLY_PRO_CONFIG, apply_chart_overlays, render_chart_tools_bar
 from etf_rotation_ui import render_etf_rotation_tab
 from stock_portfolio import compute_stock_portfolio_metrics, load_stock_portfolio
 from stock_portfolio_ui import render_stock_portfolio_subtab
@@ -1707,16 +1708,18 @@ with tab_scan:
                             "sl_label": "Planned SL",
                         }
 
-                    fig = _build_deep_dive_chart(dd_identifier, wdf, focus_ema, completed_eps, zone_pct, habit_d_levels=hd_levels)
-                    st.plotly_chart(
-                        fig,
-                        width="stretch",
-                        config={
-                            "scrollZoom": True,
-                            "displayModeBar": True,
-                            "modeBarButtonsToRemove": ["lasso2d", "select2d"],
-                        },
+                    _dd_tv_sym = f"NSE:{dd_identifier}" if (dd_type or "STOCK") == "STOCK" else f"NSE:{dd_identifier.replace(' ', '')}"
+                    _dd_tools = render_chart_tools_bar(
+                        f"dd_{dd_identifier}",
+                        last_close=float(last_row["Close"]),
+                        default_entry=(hd_levels or {}).get("entry_px"),
+                        default_target=(hd_levels or {}).get("step1_px"),
+                        default_sl=(hd_levels or {}).get("sl_px"),
+                        tv_symbol=_dd_tv_sym,
                     )
+                    fig = _build_deep_dive_chart(dd_identifier, wdf, focus_ema, completed_eps, zone_pct, habit_d_levels=hd_levels)
+                    apply_chart_overlays(fig, wdf.tail(260), _dd_tools, row=1, col=1)
+                    st.plotly_chart(fig, width="stretch", config=PLOTLY_PRO_CONFIG)
 
                     # Conclusion 1 Table
                     st.subheader(f"What Happened Earlier Whenever {dd_identifier} Touched the {focus_ema}W EMA")
