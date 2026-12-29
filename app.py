@@ -63,6 +63,7 @@ import trade_tracker as _tt_mod
 if "cat_gtt_status" not in inspect.getsource(_tt_mod.evaluate_habit_d_trade):
     importlib.reload(_tt_mod)
 from trade_tracker import (
+    PortfolioConfigCorruptedError,
     TradesFileCorruptedError,
     add_trade,
     allocate_sniper_slots,
@@ -74,8 +75,11 @@ from trade_tracker import (
     load_trades,
     mark_half_booked,
     save_portfolio_budget,
+    validate_trade_record,
 )
 from etf_rotation_ui import render_etf_rotation_tab
+from stock_portfolio import compute_stock_portfolio_metrics, load_stock_portfolio
+from stock_portfolio_ui import render_stock_portfolio_subtab
 
 
 def _safe_load_trades_ui() -> list[dict[str, Any]]:
@@ -526,23 +530,26 @@ def _track_trade_dialog(preset: dict[str, Any]) -> None:
         if cancelled:
             st.rerun()
         if submitted and sym:
-            add_trade(
-                symbol=sym,
-                buy_price=b_px,
-                initial_sl=sl_px,
-                buy_date=b_dt.isoformat(),
-                capital_inr=cap,
-                asset_type=preset.get("asset_type", "STOCK"),
-                ema_period=int(preset.get("ema_period", 200)),
-                industry=str(preset.get("industry", "")),
-                notes=notes,
-                playbook_key=pb_key,
-                step1_pct=s1_pct,
-                trail_pct=tr_pct,
-                idle_vehicle=idle_v,
-            )
-            st.toast(f"Added {sym} (₹{cap:,.0f}) under {prof['label']}!")
-            st.rerun()
+            try:
+                add_trade(
+                    symbol=sym,
+                    buy_price=b_px,
+                    initial_sl=sl_px,
+                    buy_date=b_dt.isoformat(),
+                    capital_inr=cap,
+                    asset_type=preset.get("asset_type", "STOCK"),
+                    ema_period=int(preset.get("ema_period", 200)),
+                    industry=str(preset.get("industry", "")),
+                    notes=notes,
+                    playbook_key=pb_key,
+                    step1_pct=s1_pct,
+                    trail_pct=tr_pct,
+                    idle_vehicle=idle_v,
+                )
+                st.toast(f"Added {sym} (₹{cap:,.0f}) under {prof['label']}!")
+                st.rerun()
+            except TradesFileCorruptedError as exc:
+                st.error(f"Could not save trade because `data/my_trades.json` is damaged: {exc}")
 
 
 def _render_alerts_table(
@@ -1039,7 +1046,11 @@ def _render_alerts_table(
                         int(item["ema_period"]),
                         universe_name=str(item.get("source_universe") or st.session_state.get("scan_universe_select") or ""),
                     )
-                    st.toast(f"Loaded {item['symbol']} ({item['ema_hit']}) — switch to the Deep-Dive tab.")
+                    if asset_type == "STOCK":
+                        st.session_state["_stk_pending_subtab"] = "EMA · Volume · RSI Chart"
+                        st.rerun()
+                    else:
+                        st.toast(f"Loaded {item['symbol']} ({item['ema_hit']}) — open Deep-Dive chart.")
                 if ("BUY" in item["verdict"] or item["verdict"] == "LIVE WATCH") and st.button(
                     "Track Buy",
                     key=f"{key_prefix}_track_{item['symbol']}",
@@ -1177,7 +1188,10 @@ with st.sidebar:
         key=f"sidebar_sniper_pool_{_pb_key}",
     )
     if abs(float(_pool_in) - float(_saved_budget["total_pool_inr"])) >= 1.0:
-        save_portfolio_budget(float(_pool_in), pool_divisor=_pb_div, playbook_key=_pb_key)
+        try:
+            save_portfolio_budget(float(_pool_in), pool_divisor=_pb_div, playbook_key=_pb_key)
+        except PortfolioConfigCorruptedError as exc:
+            st.error(f"Pool budget file error: {exc} Use 'Pull from GitHub' in Tab 5 or repair `data/portfolio_config.json`.")
     _trade_sz = round(float(_pool_in) / _pb_div, -3) if _pool_in >= 5000 else round(float(_pool_in) / _pb_div, 0)
     st.caption(
         f"Per-Trade (`Pool ÷ {_pb_div}`): **₹{_trade_sz:,.0f}** · "
@@ -1201,48 +1215,136 @@ with st.sidebar:
 
 st.title("Triple Weekly EMA Scanner & NSE Index Radar")
 
-tab_scan, tab_deep, tab_bt, tab_trades, tab_etf, tab_cfg = st.tabs(
+tab_scan, tab_etf, tab_bt, tab_cfg = st.tabs(
     [
-        ":material/radar: Live Scanner & Index Radar",
-        ":material/candlestick_chart: Stock / Index Deep-Dive",
-        ":material/analytics: Backtest & Accuracy Lab",
-        ":material/account_balance_wallet: My Trades (Habit D)",
+        ":material/trending_up: Stock Scanner (N50/NN50 & Mid150)",
         ":material/layers: ETF Rotation (All-32 · Pool ÷ 4)",
-        ":material/settings: IPO Sync, Cache & Alerts",
+        ":material/analytics: Backtest & Accuracy Lab",
+        ":material/settings: Sync, Cache & Alerts",
     ]
 )
 
 
 # ===========================================================================
-# TAB 1: SCANNER & INDEX RADAR
+# TAB 1: STOCK SCANNER (DHAN PERSONAL — MIRRORS ETF ROTATION 4 SUB-TABS)
 # ===========================================================================
 with tab_scan:
     _hol_notice = get_current_week_holiday_notice()
     if _hol_notice:
         st.warning(f"📅 **{_hol_notice}**")
-    radar_mode = st.segmented_control(
-        "Scan Target",
-        options=["Stock Universe Scan", "NSE Indices Radar"],
-        default="Stock Universe Scan",
-    )
 
-    if radar_mode == "Stock Universe Scan":
-        col_u, col_btn = st.columns([3, 1], vertical_alignment="bottom")
-        with col_u:
-            catalog_df = _cached_index_catalog()
-            extra_indices = [
-                n for n in catalog_df["index_name"].tolist() if n not in PRIORITY_UNIVERSES
-            ] if not catalog_df.empty else []
-            universe_options = PRIORITY_UNIVERSES + extra_indices
-            selected_universe = st.selectbox(
-                "Select NSE Index / Universe (Auto-locks matching Playbook rules)",
-                options=universe_options,
-                key="scan_universe_select",
+    _locked_universes = [
+        "NIFTY 50 + NIFTY NEXT 50 (Combined)",
+        "NIFTY MIDCAP 150",
+    ]
+    if st.session_state.get("scan_universe_select") not in _locked_universes:
+        st.session_state["scan_universe_select"] = _locked_universes[0]
+
+    col_u, col_btn = st.columns([3.2, 1.0], vertical_alignment="bottom")
+    with col_u:
+        selected_universe = st.selectbox(
+            "Select Locked Stock Playbook Universe (Dhan Personal)",
+            options=_locked_universes,
+            key="scan_universe_select",
+        )
+        _active_prof = get_strategy_profile(selected_universe)
+        _active_pk = str(_active_prof["key"])
+        if _active_pk != _pb_key:
+            st.rerun()
+    with col_btn:
+        run_stock_btn = st.button("Scan Universe", type="primary", icon=":material/play_arrow:", width="stretch")
+
+    # Strict Locked Rules Card (auto-updates for N50/NN50 vs MIDCAP 150 — mirrors ETF Rotation!)
+    _stk_div = int(_active_prof["pool_divisor"])
+    _stk_idle = str(_active_prof["idle_vehicle"])
+    _stk_z = float(_active_prof["zone_pct"])
+    _stk_sw = float(_active_prof["min_swing_pct"])
+    _stk_s1 = float(_active_prof["step1_pct"])
+    _stk_tr = float(_active_prof["trail_pct"])
+    _stk_cat = float(_active_prof["catastrophe_sl_pct"])
+    with st.container(border=True):
+        st.markdown(
+            f"**Strict Locked Rules — {_active_prof['label']} (Dhan Personal · `₹0` Brok · `0.1%` STT Both Sides · DP `₹14.75`)**"
+        )
+        c_sr1, c_sr2, c_sr3 = st.columns(3)
+        with c_sr1:
+            st.markdown(
+                "**1. Entry (Friday Close)**\n"
+                "- `BULLISH_STACK`: `50W > 100W > 200W`\n"
+                f"- Touch `200W` EMA (`±{_stk_z:.1f}%` · Swing `≥{_stk_sw:.0f}%`)\n"
+                "- Rising `200W` slope · Green / upper-half close · Not `VALUE TRAP`\n"
+                "- *Idle cash parked in **`{_stk_idle}`** (`0.001%` STT sell-only)*"
             )
-            if get_strategy_profile(selected_universe)["key"] != _pb_key:
-                st.rerun()
-        with col_btn:
-            run_stock_btn = st.button("Scan Universe", type="primary", icon=":material/play_arrow:", width="stretch")
+        with c_sr2:
+            st.markdown(
+                f"**2. Sizing (`Pool ÷ {_stk_div}` Formula)**\n"
+                f"- `Next Lot = (Idle {_stk_idle} + Open Stocks) ÷ {_stk_div}`\n"
+                "- Never double-buy an already open stock\n"
+                "- Prefer a **Fresh Sector** over held sectors\n"
+                "- *Separate tax ledger from Zerodha HUF ETF Rotation*"
+            )
+        with c_sr3:
+            st.markdown(
+                "**3. Exit (Habit D · Friday Close)**\n"
+                f"- **Phase 1:** Initial SL on **Friday Close** + Crash GTT `-{_stk_cat:.0f}%`\n"
+                f"- **Step-1 (`+{_stk_s1:.0f}%`):** Book **50%**, rotate cash into `{_stk_idle}`, cancel old GTT\n"
+                f"- **Phase 2:** Trail remaining 50% at `-{_stk_tr:.0f}%` peak (floor Cost)\n"
+                "- Hold winners `>365d` for `20% STCG → 12.5% LTCG`"
+            )
+
+    # Always-visible Portfolio KPI Strip (mirrors ETF Rotation)
+    _stk_all_trades = _safe_load_trades_ui()
+    _stk_open_cnt = sum(
+        1 for t in _stk_all_trades
+        if t.get("status") != "CLOSED" and str(t.get("playbook_key") or "LARGE_NEXT50").upper() == _active_pk
+    )
+    _stk_pf = load_stock_portfolio(_active_pk)
+    _stk_budget_fb = float(load_portfolio_budget(playbook_key=_active_pk).get("total_pool_inr") or 1000000.0)
+    _stk_metrics = compute_stock_portfolio_metrics(
+        _stk_pf,
+        playbook_key=_active_pk,
+        all_trades=_stk_all_trades,
+        fallback_pool_inr=_stk_budget_fb,
+    )
+    if _stk_metrics["tax_debt_inr"] > 0:
+        st.warning(
+            f"**FY Tax Reserve Alert ({_active_prof['label']}):** Est. unpaid tax = **₹{_stk_metrics['tax_debt_inr']:,.0f}** "
+            f"— keep reserved in `{_stk_idle}` before buying the next stock lot!"
+        )
+    with st.container(border=True):
+        with st.container(horizontal=True):
+            st.metric("Total Pool (MTM)", f"₹{_stk_metrics['total_pool_inr']:,.0f}", f"Invested ₹{_stk_metrics['net_invested_inr']:,.0f} ({_stk_metrics['abs_ret_pct']:+.2f}%)", border=True)
+            st.metric(f"Next New Lot (Pool ÷ {_stk_div})", f"₹{_stk_metrics['next_lot_inr']:,.0f}", f"{_stk_metrics['full_slots_free']} full slot(s) free", border=True)
+            st.metric(f"Idle {_stk_idle}", f"₹{_stk_metrics['idle_cash_inr']:,.0f}", f"{_stk_metrics['open_count']} open · Cost ₹{_stk_metrics['open_cost_inr']:,.0f}", border=True)
+            st.metric("Portfolio XIRR (Post / Pre)", f"{_stk_metrics['xirr_post_pct']:.2f}%" if _stk_metrics["has_cashflows"] else "Log Deposit", f"Pre {_stk_metrics['xirr_pre_pct']:.2f}%" if _stk_metrics["has_cashflows"] else "In Portfolio tab", border=True)
+            st.metric("STT + Charges", f"₹{_stk_metrics['total_charges_inr']:,.0f}", f"STT ₹{_stk_metrics['total_stt_inr']:,.0f} · Brok ₹{_stk_metrics['total_brokerage_inr']:,.0f}", border=True)
+            st.metric("Est. Tax Due / Paid", f"₹{_stk_metrics['tax_due_total_inr']:,.0f}", f"Paid ₹{_stk_metrics['tax_paid_total_inr']:,.0f} · Unr ₹{_stk_metrics['est_unr_tax_inr']:,.0f}", border=True)
+
+    # Stateful 4 Sub-Tabs (supports ONE-CLICK jump to Chart!)
+    _stk_nav_opts = [
+        "Live Signals & Buy Guidance",
+        "EMA · Volume · RSI Chart",
+        "My Open Stock Trades (Habit D)",
+        "Portfolio, XIRR, Tax & Brokerage",
+    ]
+    _stk_pending_sub = st.session_state.pop("_stk_pending_subtab", None)
+    if _stk_pending_sub in _stk_nav_opts:
+        st.session_state["stk_scan_subtab"] = _stk_pending_sub
+    if st.session_state.get("stk_scan_subtab") not in _stk_nav_opts:
+        st.session_state["stk_scan_subtab"] = _stk_nav_opts[0]
+    _stk_open_lbl = f"My Open Stock Trades ({_stk_open_cnt})"
+    _stk_subtab = st.segmented_control(
+        "Stock Scanner View",
+        options=_stk_nav_opts,
+        format_func=lambda x: _stk_open_lbl if x == "My Open Stock Trades (Habit D)" else x,
+        key="stk_scan_subtab",
+        label_visibility="collapsed",
+        width="stretch",
+    ) or _stk_nav_opts[0]
+
+    # SUB-TAB 1: LIVE SIGNALS & BUY GUIDANCE
+    if _stk_subtab == "Live Signals & Buy Guidance":
+        # (Universe selector & Scan button live in the top Stock Scanner bar above sub-tabs)
 
         is_all_nse = selected_universe == "ALL NSE + NEW IPOs (EQUITY_L)"
         min_turn = DEFAULT_MIN_WEEKLY_TURNOVER_CR
@@ -1297,8 +1399,9 @@ with tab_scan:
                     "open_count": 0,
                 }
                 for _a in alerts:
-                    _a["slot_decision"] = "BLOCKED (Corrupt my_trades.json)"
-                    _a["allocated_inr"] = 0.0
+                    _a["slot_recommendation"] = "BLOCKED (Corrupt my_trades.json)"
+                    _a["recommended_capital_inr"] = 0.0
+                    _a.pop("slot_priority_rank", None)
                 st.warning("Position sizing is paused because `data/my_trades.json` is damaged. Restore it in Tab 5 before sizing new buys.")
             else:
                 alerts, slot_summary = allocate_sniper_slots(
@@ -1352,7 +1455,7 @@ with tab_scan:
                 _action_alerts = []
                 for _tr in _pb_open_trades:
                     _ev_o = evaluate_habit_d_trade(_tr, load_trade_weekly_df(_tr["symbol"], _tr.get("asset_type", "STOCK")))
-                    if any(k in _ev_o["action_status"] for k in ("BOOK 50%", "EXIT", "WATCH FRIDAY")):
+                    if any(k in _ev_o["action_status"] for k in ("BOOK 50%", "EXIT", "WATCH FRIDAY", "STALE DATA", "INVALID TRADE")):
                         _action_alerts.append(_ev_o)
                 if _action_alerts:
                     for _act in _action_alerts:
@@ -1392,297 +1495,540 @@ with tab_scan:
                 with st.expander(f"Recent IPOs Building History (< 50 Weeks Listed): {len(scan_res['young_ipos'])}"):
                     st.dataframe(pd.DataFrame(scan_res["young_ipos"]), hide_index=True)
 
-    else:
-        # NSE INDICES RADAR
-        col_i1, col_i2 = st.columns([3, 1], vertical_alignment="bottom")
-        with col_i1:
-            idx_scope = st.segmented_control(
-                "NSE Index Universe",
-                options=["CORE (~34 Broad + Sector + Thematic)", "ALL (~139 Listed NSE Indices)"],
-                default="CORE (~34 Broad + Sector + Thematic)",
+
+    # SUB-TAB 2: EMA · VOLUME · RSI CHART (DEEP-DIVE)
+    elif _stk_subtab == "EMA · Volume · RSI Chart":
+        c_type, c_sym, c_ema, c_go = st.columns([1.2, 2.3, 1.0, 1.0], vertical_alignment="bottom")
+        with c_type:
+            dd_type = st.segmented_control(
+                "Asset Type",
+                options=["STOCK", "INDEX"],
+                default=st.session_state.get("selected_deep_dive_type", "STOCK"),
+                key="dd_asset_type",
             )
-        with col_i2:
-            run_idx_btn = st.button("Scan NSE Indices", type="primary", icon=":material/play_arrow:", width="stretch")
-
-        if run_idx_btn:
-            scope_key = "ALL" if (idx_scope and idx_scope.startswith("ALL")) else "CORE"
-            prog = st.progress(0, text="Fetching NSE Indices historical OHLC & turnover...")
-
-            def _on_idx_prog(done: int, total: int, name: str) -> None:
-                prog.progress(min(done / max(total, 1), 1.0), text=f"Analyzing {name} ({done}/{total})...")
-
-            idx_res = scan_nse_indices(
-                index_scope=scope_key,
-                zone_pct=zone_pct,
-                min_swing_away_pct=min_swing_pct,
-                scan_mode=scan_mode or "HYBRID",
-                include_atr_near_miss=include_atr_near,
-                enable_profit_radar=enable_profit_radar,
-                force_refresh=force_refresh,
-                progress_cb=_on_idx_prog,
-            )
-            prog.empty()
-            st.session_state["index_scan_result"] = idx_res
-
-        idx_res = st.session_state.get("index_scan_result")
-        if idx_res:
-            idx_alerts = idx_res["alerts"]
-            with st.container(horizontal=True):
-                st.metric("Indices Scanned", idx_res["total_scanned"], border=True)
-                st.metric("Indices at EMA / Climax", len(idx_alerts), border=True)
-                st.metric(
-                    "Bullish Index Setups",
-                    sum(1 for a in idx_alerts if "BUY" in a["verdict"] or a["verdict"] == "LIVE WATCH"),
-                    border=True,
+        with c_sym:
+            if dd_type == "INDEX":
+                cat_df = _cached_index_catalog()
+                idx_list = cat_df["index_name"].tolist() if not cat_df.empty else CORE_NSE_INDICES
+                default_idx_val = st.session_state.get("selected_deep_dive_id", "NIFTY 50")
+                if default_idx_val not in idx_list:
+                    default_idx_val = idx_list[0]
+                dd_identifier = st.selectbox(
+                    "Select NSE Index",
+                    options=idx_list,
+                    index=idx_list.index(default_idx_val),
+                    key="dd_index_select",
                 )
+            else:
+                master_df = _cached_equity_master()
+                def_sym = (
+                    st.session_state.get("selected_deep_dive_id", "ASHOKLEY")
+                    if st.session_state.get("selected_deep_dive_type") == "STOCK"
+                    else "ASHOKLEY"
+                )
+                if not master_df.empty:
+                    opts_df = master_df[["symbol", "company_name"]].drop_duplicates("symbol").sort_values("symbol")
+                    labels = [f"{r['symbol']} — {r['company_name']}" for _, r in opts_df.iterrows()]
+                    sym_list = opts_df["symbol"].tolist()
+                    def_idx = sym_list.index(def_sym) if def_sym in sym_list else (sym_list.index("RELIANCE") if "RELIANCE" in sym_list else 0)
+                    chosen_label = st.selectbox(
+                        "Search NSE Stock (type name or symbol, e.g. Tata Steel, Ashok Leyland)",
+                        options=labels,
+                        index=def_idx,
+                        key="dd_stock_select",
+                    )
+                    dd_identifier = chosen_label.split(" — ", 1)[0].strip()
+                else:
+                    dd_identifier = st.text_input(
+                        "NSE Stock Symbol (e.g. RELIANCE, TATASTEEL, ASHOKLEY)",
+                        value=def_sym,
+                        key="dd_stock_input",
+                    ).strip().upper().replace(".NS", "")
+        with c_ema:
+            ema_opts_dd = [50, 100, 200]
+            def_ema_dd = st.session_state.get("selected_deep_dive_ema", 50)
+            dd_ema_idx = ema_opts_dd.index(def_ema_dd) if def_ema_dd in ema_opts_dd else 0
+            dd_ema = st.selectbox("Focus EMA Band", options=ema_opts_dd, index=dd_ema_idx, key="dd_ema_select")
+        with c_go:
+            load_dd = st.button("Analyze", type="primary", icon=":material/search:", width="stretch")
 
-            if idx_alerts:
-                with st.container(horizontal=True):
-                    if st.button("Send Index Alerts to Telegram", icon=":material/send:"):
-                        s = st.session_state["alert_settings"]
-                        ok, msg = send_telegram_alerts("NSE INDICES RADAR", filter_alerts_for_dispatch(idx_alerts, s), s, idx_res.get("nifty_regime"))
-                        st.success(msg) if ok else st.error(msg)
-                    if st.button("Send Index Digest Email", icon=":material/mail:"):
-                        s = st.session_state["alert_settings"]
-                        ok, msg = send_email_alerts("NSE INDICES RADAR", filter_alerts_for_dispatch(idx_alerts, s), s, idx_res.get("nifty_regime"))
-                        st.success(msg) if ok else st.error(msg)
-
-            _render_alerts_table(idx_alerts, key_prefix="index_scan", asset_type="INDEX")
-
-            if idx_res.get("all_snapshots"):
-                with st.expander("All Scanned NSE Indices Distance Overview"):
-                    snap_df = pd.DataFrame(idx_res["all_snapshots"])
-                    st.dataframe(
-                        snap_df,
-                        hide_index=True,
-                        column_config={
-                            "dist_50_pct": st.column_config.NumberColumn("50W Dist%", format="%+.2f%%"),
-                            "dist_100_pct": st.column_config.NumberColumn("100W Dist%", format="%+.2f%%"),
-                            "dist_200_pct": st.column_config.NumberColumn("200W Dist%", format="%+.2f%%"),
-                            "rsi_14": st.column_config.NumberColumn("14W RSI", format="%.1f"),
-                            "rvol": st.column_config.NumberColumn("RVOL", format="%.2fx"),
-                        },
+        if load_dd or dd_identifier:
+            if dd_identifier:
+                _dd_uni = str(st.session_state.get("selected_deep_dive_universe") or st.session_state.get("scan_universe_select") or "NIFTY 50")
+                _dd_prof = get_strategy_profile(_dd_uni)
+                _dd_zone = float(_dd_prof["zone_pct"]) if playbook_lock else zone_pct
+                _dd_swing = float(_dd_prof["min_swing_pct"]) if playbook_lock else min_swing_pct
+                with st.spinner(f"Loading weekly structure & touch history for {dd_identifier}..."):
+                    dd_data = load_single_asset_deep_dive(
+                        dd_identifier,
+                        asset_type=dd_type or "STOCK",
+                        zone_pct=_dd_zone,
+                        min_swing_away_pct=_dd_swing,
+                        universe_name=_dd_uni,
                     )
 
+                if "error" in dd_data:
+                    st.warning(dd_data["error"])
+                else:
+                    wdf = dd_data["weekly_df"]
+                    meta = dd_data["meta"]
+                    eligible = meta.get("eligible_emas", [])
+                    last_row = wdf.iloc[-1]
 
-# ===========================================================================
-# TAB 2: STOCK / INDEX DEEP-DIVE
-# ===========================================================================
-with tab_deep:
-    c_type, c_sym, c_ema, c_go = st.columns([1.2, 2.3, 1.0, 1.0], vertical_alignment="bottom")
-    with c_type:
-        dd_type = st.segmented_control(
-            "Asset Type",
-            options=["STOCK", "INDEX"],
-            default=st.session_state.get("selected_deep_dive_type", "STOCK"),
-            key="dd_asset_type",
+                    with st.container(horizontal=True):
+                        st.metric("Latest Close", f"{last_row['Close']:,.2f}", f"{last_row.get('Weekly_Ret_Pct', 0):+.2f}% (1W)", border=True)
+                        for p in (50, 100, 200):
+                            if p in eligible and pd.notna(last_row.get(f"EMA_{p}")):
+                                st.metric(
+                                    f"{p}W EMA",
+                                    f"{last_row[f'EMA_{p}']:,.2f}",
+                                    f"{last_row[f'Dist_{p}_Pct']:+.2f}% away",
+                                    border=True,
+                                )
+                            else:
+                                st.metric(f"{p}W EMA", "N/A", f"Need {p}W (has {meta['total_weeks']}W)", border=True)
+                        rsi_disp = f"{last_row['RSI_14']:.1f}" if pd.notna(last_row.get("RSI_14")) else "NA"
+                        rvol_disp = f"{last_row['RVOL_Adj']:.2f}x" if (meta["has_volume"] and pd.notna(last_row.get("RVOL_Adj"))) else "No-Vol Mode"
+                        st.metric("14W RSI / RVOL", f"{rsi_disp} / {rvol_disp}", border=True)
+
+                    # Plain-English Verdict & Story Card (when inside zone / extension / near-miss)
+                    ev = dd_data.get("alert_eval")
+                    if ev:
+                        with st.container(border=True):
+                            with st.container(horizontal=True):
+                                st.subheader(f"{ev['symbol']} · {ev['ema_hit']} EMA")
+                                st.markdown(_verdict_badge_label(ev["verdict"]))
+                                if ev.get("pattern_tier"):
+                                    st.markdown(_pattern_badge_label(ev["pattern_tier"]))
+                                if ev.get("is_sniper"):
+                                    st.markdown(":violet-badge[200W Bull-Stack Sniper]")
+                                bt_lbl_dd = ev.get("rule_backtest_label")
+                                bt_part_dd = f" · 10Y Rule Win: **{bt_lbl_dd}**" if bt_lbl_dd else ""
+                                st.markdown(f"**Score: {ev['conviction_score']}%**{bt_part_dd} · `{ev['signal_status']}`")
+                            _render_should_buy_box(ev)
+                            c_dd1, c_dd2 = st.columns(2)
+                            with c_dd1:
+                                st.markdown("**What the Chart Shows Now**")
+                                st.markdown(f"- {ev.get('simple_trend', '')}")
+                                st.markdown(f"- {ev.get('simple_touch_line', '')}")
+                                st.markdown(f"- **{ev.get('expected_outcome_line', '')}**")
+                                st.markdown(f"- **Safe Stop-Loss:** Weekly close below `{ev['invalidation_px']:,.2f}`")
+                            with c_dd2:
+                                st.markdown(f"**Past Track Record on {ev['ema_hit']} EMA**")
+                                st.markdown(f"**{ev.get('simple_history_headline', '')}**")
+                                for b in (ev.get("simple_history_bullets") or [])[:5]:
+                                    st.markdown(f"- {b}")
+                            if ev.get("score_breakdown"):
+                                with st.expander(f"Where the {ev['conviction_score']}% Score Comes From"):
+                                    st.dataframe(pd.DataFrame(ev["score_breakdown"]), hide_index=True)
+                            with st.container(horizontal=True):
+                                st.caption(f"Execution Plan: {ev['profit_guidance']}")
+                                if ("BUY" in ev["verdict"] or ev["verdict"] == "LIVE WATCH") and st.button(
+                                    "Track Buy (Habit D)",
+                                    key=f"dd_track_{ev['symbol']}",
+                                    icon=":material/add_task:",
+                                ):
+                                    _track_trade_dialog(
+                                        {
+                                            "symbol": ev["symbol"],
+                                            "buy_price": float(ev["close"]),
+                                            "initial_sl": float(ev["invalidation_px"]),
+                                            "asset_type": ev.get("asset_type", "STOCK"),
+                                            "ema_period": int(ev["ema_period"]),
+                                        }
+                                    )
+                    else:
+                        st.info(
+                            f"{dd_identifier} is currently outside ±{zone_pct:.1f}% of all eligible EMAs and not in a violent profit-booking climax. "
+                            f"You can still inspect its full historical touch behavior below."
+                        )
+
+                    # Focus EMA check
+                    focus_ema = dd_ema if dd_ema in eligible else (eligible[0] if eligible else 50)
+                    ep_bundle = dd_data["episodes_by_ema"].get(focus_ema, {"last_3_episodes": [], "completed_episodes": [], "active_episode": None, "touch_fatigue_3y": 0})
+                    completed_eps = [e.to_dict() for e in ep_bundle.get("completed_episodes", [])]
+                    last_3_eps = [e.to_dict() for e in ep_bundle.get("last_3_episodes", [])]
+
+                    # Habit D overlay lines from Open Tracked Trade (priority) or active Buy eval
+                    hd_levels: dict[str, Any] | None = None
+                    open_match = [t for t in _safe_load_trades_ui() if t.get("status") != "CLOSED" and t.get("symbol") == dd_identifier]
+                    if open_match:
+                        ev_tr = evaluate_habit_d_trade(open_match[-1], wdf)
+                        hd_levels = {
+                            "entry_px": ev_tr["buy_price"],
+                            "step1_px": None if ev_tr.get("half_booked") else ev_tr["step1_target_px"],
+                            "step1_pct": ev_tr.get("step1_pct", HABIT_D_STEP1_PCT),
+                            "sl_px": ev_tr["active_sl"],
+                            "sl_label": f"Trail SL (-{ev_tr.get('trail_pct', HABIT_D_TRAIL_PCT):.0f}%)" if ev_tr.get("half_booked") else "Initial SL",
+                        }
+                    elif ev and ("BUY" in ev["verdict"] or ev["verdict"] == "LIVE WATCH"):
+                        hd_levels = {
+                            "entry_px": ev["close"],
+                            "step1_px": ev.get("habit_d_step1_px") or round(float(ev["close"]) * (1.0 + float(active_profile["step1_pct"]) / 100.0), 2),
+                            "step1_pct": float(ev.get("habit_d_step1_pct") or active_profile["step1_pct"]),
+                            "sl_px": ev["invalidation_px"],
+                            "sl_label": "Planned SL",
+                        }
+
+                    fig = _build_deep_dive_chart(dd_identifier, wdf, focus_ema, completed_eps, zone_pct, habit_d_levels=hd_levels)
+                    st.plotly_chart(fig, config={"scrollZoom": False})
+
+                    # Conclusion 1 Table
+                    st.subheader(f"What Happened Earlier Whenever {dd_identifier} Touched the {focus_ema}W EMA")
+                    if ep_bundle.get("active_episode"):
+                        act = ep_bundle["active_episode"]
+                        st.info(
+                            f"Ongoing touch started {act['start_date']} ({act['weeks_in_zone']} weeks ago) — "
+                            f"Gain so far: {act['mfe_so_far_pct']:+.1f}%, Max dip so far: {act['mae_so_far_pct']:+.1f}%."
+                        )
+                    if last_3_eps:
+                        ep_df = pd.DataFrame(completed_eps[::-1])
+                        cols = [
+                            "touch_date", "touch_close", "ema_at_touch", "prior_trend",
+                            "mfe_pct", "mae_pct", "return_to_ema_pct", "retouch_date",
+                            "weeks_elapsed", "rsi_at_touch", "rvol_at_touch", "outcome",
+                        ]
+                        st.dataframe(
+                            ep_df[[c for c in cols if c in ep_df.columns]],
+                            hide_index=True,
+                            column_config={
+                                "touch_date": "Touch Date",
+                                "touch_close": st.column_config.NumberColumn("Price at Touch", format="%.2f"),
+                                "ema_at_touch": st.column_config.NumberColumn(f"{focus_ema}W EMA", format="%.2f"),
+                                "prior_trend": "Trend Before Touch",
+                                "mfe_pct": st.column_config.NumberColumn("Max Rebound %", format="%+.1f%%"),
+                                "mae_pct": st.column_config.NumberColumn("Worst Dip First %", format="%+.1f%%"),
+                                "return_to_ema_pct": st.column_config.NumberColumn("Drop Back to EMA %", format="%+.1f%%"),
+                                "retouch_date": "Next Touch Date",
+                                "weeks_elapsed": "Weeks",
+                                "rsi_at_touch": st.column_config.NumberColumn("14W RSI", format="%.1f"),
+                                "rvol_at_touch": st.column_config.NumberColumn("Volume vs Avg", format="%.2fx"),
+                                "outcome": "Result",
+                            },
+                        )
+                    else:
+                        st.caption(f"No completed touch cycles found yet on {focus_ema}W EMA for {dd_identifier}.")
+
+
+    # SUB-TAB 3: MY OPEN STOCK TRADES (HABIT D)
+    elif _stk_subtab == "My Open Stock Trades (Habit D)":
+        _sleeve_opts = {
+            "LARGE_NEXT50": "NIFTY 50 / Next 50 (NIFTYBEES · Pool ÷ 4 · +12% / -15%)",
+            "MIDCAP_150": "NIFTY MIDCAP 150 (MID150BEES · Pool ÷ 5 · +13% / -20%)",
+        }
+        _tab_pb_choice = st.segmented_control(
+            "Playbook Sleeve View",
+            options=["LARGE_NEXT50", "MIDCAP_150", "ALL"],
+            format_func=lambda k: _sleeve_opts.get(k, "All Open Trades"),
+            default=_pb_key,
+            key="tab_trades_sleeve_filter",
         )
-    with c_sym:
-        if dd_type == "INDEX":
-            cat_df = _cached_index_catalog()
-            idx_list = cat_df["index_name"].tolist() if not cat_df.empty else CORE_NSE_INDICES
-            default_idx_val = st.session_state.get("selected_deep_dive_id", "NIFTY 50")
-            if default_idx_val not in idx_list:
-                default_idx_val = idx_list[0]
-            dd_identifier = st.selectbox(
-                "Select NSE Index",
-                options=idx_list,
-                index=idx_list.index(default_idx_val),
-                key="dd_index_select",
-            )
+        _view_pb = _tab_pb_choice if _tab_pb_choice in STRATEGY_PROFILES else _pb_key
+        _view_prof = STRATEGY_PROFILES[_view_pb]
+        _v_s1 = float(_view_prof["step1_pct"])
+        _v_tr = float(_view_prof["trail_pct"])
+        _v_div = int(_view_prof["pool_divisor"])
+        _v_idle = str(_view_prof["idle_vehicle"])
+
+        st.subheader(f"My Trades — {_view_prof['label']} (Book 50% at +{_v_s1:.0f}% · Trail -{_v_tr:.0f}% Peak · Pool ÷ {_v_div})")
+        st.caption(
+            "Log your actual buy price here (or click **Track Buy** on any scanner card). "
+            f"Before `+{_v_s1:.0f}%` hits, Initial SL (`min(EMA × 0.965, max(EMA - 1×ATR_14, Touch_Low × 0.99))`) is checked **strictly on Friday Weekly Closes**. "
+            f"Once `+{_v_s1:.0f}%` hits, book 50%, rotate half cash back into `{_v_idle}`, "
+            f"raise your weekly-close trailing stop (`max(Buy Price, Peak × {1.0 - _v_tr / 100.0:.2f})`), "
+            "and hold past `365` days for the `20% STCG → 12.5% LTCG` tax drop."
+        )
+
+        if is_github_sync_enabled():
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.badge("GitHub Cloud Sync ON", color="green", icon=":material/cloud_done:")
+                if st.button("Pull from GitHub", key="tab4_gh_pull", icon=":material/cloud_download:"):
+                    ok_gh, msg_gh = sync_all_from_github()
+                    st.session_state["gh_last_sync_status"] = (ok_gh, msg_gh)
+                    st.rerun()
+                if st.button("Push to GitHub", key="tab4_gh_push", icon=":material/cloud_upload:"):
+                    ok_gh, msg_gh = push_all_to_github()
+                    st.session_state["gh_last_sync_status"] = (ok_gh, msg_gh)
+                    st.rerun()
+                _last_gh = st.session_state.get("gh_last_sync_status")
+                if _last_gh:
+                    st.caption(("✅ " if _last_gh[0] else "⚠️ ") + str(_last_gh[1]))
         else:
-            master_df = _cached_equity_master()
-            def_sym = (
-                st.session_state.get("selected_deep_dive_id", "ASHOKLEY")
-                if st.session_state.get("selected_deep_dive_type") == "STOCK"
-                else "ASHOKLEY"
+            st.caption(
+                "Cloud Persistence: Local JSON mode. To auto-save edits across free Streamlit Cloud restarts and sync with your Friday Telegram bot, add your GitHub Repo + PAT in the **Sync, Cache & Alerts** tab."
             )
-            if not master_df.empty:
-                opts_df = master_df[["symbol", "company_name"]].drop_duplicates("symbol").sort_values("symbol")
-                labels = [f"{r['symbol']} — {r['company_name']}" for _, r in opts_df.iterrows()]
-                sym_list = opts_df["symbol"].tolist()
-                def_idx = sym_list.index(def_sym) if def_sym in sym_list else (sym_list.index("RELIANCE") if "RELIANCE" in sym_list else 0)
-                chosen_label = st.selectbox(
-                    "Search NSE Stock (type name or symbol, e.g. Tata Steel, Ashok Leyland)",
-                    options=labels,
-                    index=def_idx,
-                    key="dd_stock_select",
-                )
-                dd_identifier = chosen_label.split(" — ", 1)[0].strip()
+
+        _tab_budget = load_portfolio_budget(playbook_key=_view_pb)
+        _all_trades_tmp = _safe_load_trades_ui()
+        if st.session_state.get("trades_file_corrupted"):
+            st.error("Portfolio summary and sizing are paused because `data/my_trades.json` is damaged. Use **Pull from GitHub** in Tab 5 or repair the file.")
+            _open_tmp = []
+            _tab_slot_summary = {
+                "effective_pool_inr": 0.0,
+                "realized_pnl_inr": 0.0,
+                "trade_size_inr": 0.0,
+                "deployed_inr": 0.0,
+                "open_count": 0,
+                "available_cash_inr": 0.0,
+                "full_slots_free": 0,
+                "held_sectors": [],
+            }
+        else:
+            if _tab_pb_choice == "ALL":
+                _open_tmp = [t for t in _all_trades_tmp if t.get("status") != "CLOSED"]
             else:
-                dd_identifier = st.text_input(
-                    "NSE Stock Symbol (e.g. RELIANCE, TATASTEEL, ASHOKLEY)",
-                    value=def_sym,
-                    key="dd_stock_input",
-                ).strip().upper().replace(".NS", "")
-    with c_ema:
-        ema_opts_dd = [50, 100, 200]
-        def_ema_dd = st.session_state.get("selected_deep_dive_ema", 50)
-        dd_ema_idx = ema_opts_dd.index(def_ema_dd) if def_ema_dd in ema_opts_dd else 0
-        dd_ema = st.selectbox("Focus EMA Band", options=ema_opts_dd, index=dd_ema_idx, key="dd_ema_select")
-    with c_go:
-        load_dd = st.button("Analyze", type="primary", icon=":material/search:", width="stretch")
+                _open_tmp = [t for t in _all_trades_tmp if t.get("status") != "CLOSED" and str(t.get("playbook_key") or "LARGE_NEXT50") == _view_pb]
+            _, _tab_slot_summary = allocate_sniper_slots(
+                [],
+                _all_trades_tmp,
+                float(_tab_budget["total_pool_inr"]),
+                divisor=_v_div,
+                sniper_only=True,
+                compound_realized_pnl=True,
+                playbook_key=_view_pb,
+            )
 
-    if load_dd or dd_identifier:
-        if dd_identifier:
-            _dd_uni = str(st.session_state.get("selected_deep_dive_universe") or st.session_state.get("scan_universe_select") or "NIFTY 50")
-            _dd_prof = get_strategy_profile(_dd_uni)
-            _dd_zone = float(_dd_prof["zone_pct"]) if playbook_lock else zone_pct
-            _dd_swing = float(_dd_prof["min_swing_pct"]) if playbook_lock else min_swing_pct
-            with st.spinner(f"Loading weekly structure & touch history for {dd_identifier}..."):
-                dd_data = load_single_asset_deep_dive(
-                    dd_identifier,
-                    asset_type=dd_type or "STOCK",
-                    zone_pct=_dd_zone,
-                    min_swing_away_pct=_dd_swing,
-                    universe_name=_dd_uni,
-                )
-
-            if "error" in dd_data:
-                st.warning(dd_data["error"])
-            else:
-                wdf = dd_data["weekly_df"]
-                meta = dd_data["meta"]
-                eligible = meta.get("eligible_emas", [])
-                last_row = wdf.iloc[-1]
-
+        if not st.session_state.get("trades_file_corrupted"):
+            with st.container(border=True):
                 with st.container(horizontal=True):
-                    st.metric("Latest Close", f"{last_row['Close']:,.2f}", f"{last_row.get('Weekly_Ret_Pct', 0):+.2f}% (1W)", border=True)
-                    for p in (50, 100, 200):
-                        if p in eligible and pd.notna(last_row.get(f"EMA_{p}")):
+                    _pnl_note = f" (Realized: ₹{_tab_slot_summary['realized_pnl_inr']:+,.0f})" if _tab_slot_summary.get("realized_pnl_inr") else f"Pool ÷ {_v_div}"
+                    st.metric(f"{_v_idle} Effective Pool", f"₹{_tab_slot_summary['effective_pool_inr']:,.0f}", _pnl_note, border=True)
+                    st.metric(f"Target Slot ({round(100/_v_div)}%)", f"₹{_tab_slot_summary['trade_size_inr']:,.0f}", border=True)
+                    st.metric("Active Stock Risk", f"₹{_tab_slot_summary['deployed_inr']:,.0f}", f"{_tab_slot_summary['open_count']} open trade(s)", border=True)
+                    st.metric(
+                        f"Idle Pool ({_v_idle})",
+                        f"₹{_tab_slot_summary['available_cash_inr']:,.0f}",
+                        f"{_tab_slot_summary['full_slots_free']} full slot(s) ready",
+                        border=True,
+                    )
+                _sec_held_list = ", ".join(_tab_slot_summary["held_sectors"]) if _tab_slot_summary["held_sectors"] else "None"
+                st.caption(
+                    f"**4 Slot Priority Rules ({_view_prof['label']} · `{_v_idle}`):** "
+                    f"(1) Max `Pool ÷ {_v_div}` per stock — rotate profits back to `{_v_idle}` when 50% books at `+{_v_s1:.0f}%` · "
+                    f"(2) Never double-buy an already open stock · "
+                    f"(3) Prefer a **Fresh Sector** over already-held sectors (`{_sec_held_list}`) · "
+                    f"(4) Tie-break by Setup Score + Delivery `≥50%`."
+                )
+
+        with st.expander(f"+ Log a New Trade Manually ({_view_prof['label']})"):
+            master_df_tr = _cached_equity_master()
+            _def_m_cap = float(_tab_slot_summary["trade_size_inr"] or 250000.0)
+            with st.form("manual_add_trade_form"):
+                c_m1, c_m2, c_m3, c_m4 = st.columns(4)
+                with c_m1:
+                    if not master_df_tr.empty:
+                        syms_tr = sorted(master_df_tr["symbol"].dropna().unique().tolist())
+                        m_sym = st.selectbox("Symbol", options=syms_tr, index=syms_tr.index("TATASTEEL") if "TATASTEEL" in syms_tr else 0)
+                    else:
+                        m_sym = st.text_input("Symbol", value="TATASTEEL").strip().upper()
+                    m_ema = st.selectbox("Setup EMA", options=[200, 100, 50], index=0)
+                with c_m2:
+                    m_px = st.number_input("Buy Price (₹)", min_value=0.01, value=160.0, step=0.5)
+                    m_dt = st.date_input("Buy Date", value=date.today())
+                with c_m3:
+                    m_sl = st.number_input("Initial SL (Weekly Close < ₹)", min_value=0.01, value=152.0, step=0.5)
+                    m_cap = st.number_input("Capital Deployed (₹)", min_value=1000.0, value=_def_m_cap, step=10000.0)
+                with c_m4:
+                    m_pb = st.selectbox(
+                        "Playbook Sleeve",
+                        options=["LARGE_NEXT50", "MIDCAP_150"],
+                        index=0 if _view_pb == "LARGE_NEXT50" else 1,
+                        format_func=lambda k: STRATEGY_PROFILES[k]["label"],
+                    )
+                    m_note = st.text_input("Notes", value="")
+                if st.form_submit_button("Add Trade to Tracker", type="primary", icon=":material/add_task:"):
+                    _chosen_m_prof = STRATEGY_PROFILES[m_pb]
+                    try:
+                        add_trade(
+                            symbol=m_sym,
+                            buy_price=m_px,
+                            initial_sl=m_sl,
+                            buy_date=m_dt.isoformat(),
+                            capital_inr=m_cap,
+                            asset_type="STOCK",
+                            ema_period=int(m_ema),
+                            notes=m_note,
+                            playbook_key=m_pb,
+                            step1_pct=float(_chosen_m_prof["step1_pct"]),
+                            trail_pct=float(_chosen_m_prof["trail_pct"]),
+                            idle_vehicle=str(_chosen_m_prof["idle_vehicle"]),
+                        )
+                        st.success(f"Added {m_sym} at ₹{m_px:,.2f} (₹{m_cap:,.0f}) under {_chosen_m_prof['label']}.")
+                        st.rerun()
+                    except TradesFileCorruptedError as exc:
+                        st.error(f"Could not save trade because `data/my_trades.json` is damaged: {exc}")
+
+        all_trades = _all_trades_tmp
+        open_trades = _open_tmp
+        closed_trades = [t for t in all_trades if t.get("status") == "CLOSED"]
+
+        if open_trades:
+            evaluated_open: list[dict[str, Any]] = []
+            for tr in open_trades:
+                w_tr = load_trade_weekly_df(tr["symbol"], tr.get("asset_type", "STOCK"))
+                evaluated_open.append(evaluate_habit_d_trade(tr, w_tr))
+
+            phase1_cnt = sum(1 for x in evaluated_open if not x.get("half_booked"))
+            phase2_cnt = sum(1 for x in evaluated_open if x.get("half_booked"))
+            action_cnt = sum(
+                1
+                for x in evaluated_open
+                if any(k in x["action_status"] for k in ("BOOK 50%", "EXIT", "WATCH FRIDAY", "STALE DATA", "INVALID TRADE"))
+            )
+            with st.container(horizontal=True):
+                st.metric("Open Trades", len(evaluated_open), border=True)
+                st.metric(f"Phase 1 (Waiting +{_v_s1:.0f}%)", phase1_cnt, border=True)
+                st.metric("Phase 2 (Trailing Risk-Free)", phase2_cnt, border=True)
+                st.metric("Action Needed Now", action_cnt, border=True)
+
+            if st.button("Send Habit D Trade Alerts to Telegram", icon=":material/send:", key="send_habit_d_tg"):
+                ok_hd, msg_hd = send_habit_d_telegram_alerts(evaluated_open, st.session_state["alert_settings"])
+                st.success(msg_hd) if ok_hd else st.error(msg_hd)
+
+            for ev_tr in evaluated_open:
+                _tr_s1 = float(ev_tr.get("step1_pct") or _v_s1)
+                _tr_tr = float(ev_tr.get("trail_pct") or _v_tr)
+                _tr_pb_lbl = "Midcap 150" if ev_tr.get("playbook_key") == "MIDCAP_150" else "N50/Next50"
+                with st.container(border=True):
+                    c_th, c_tb = st.columns([4.2, 1.8], vertical_alignment="center")
+                    with c_th:
+                        with st.container(horizontal=True):
+                            st.markdown(f"### {ev_tr['symbol']} · {ev_tr.get('ema_period', 200)}W Setup")
+                            tone = ev_tr["status_tone"]
+                            st.markdown(f":{tone}-badge[{ev_tr['action_status']}]")
+                            st.markdown(f":blue-badge[{_tr_pb_lbl} · +{_tr_s1:.0f}%/-{_tr_tr:.0f}%]")
+                            st.markdown(f":gray-badge[{ev_tr['tax_tier']} · {ev_tr['ltcg_progress']}]")
+                            if not ev_tr.get("invalid_trade") and not ev_tr.get("half_booked") and ev_tr.get("asset_type", "STOCK") == "STOCK":
+                                _tr_earn = fetch_upcoming_earnings_info(ev_tr["symbol"])
+                                if _tr_earn.get("earnings_within_7d"):
+                                    st.markdown(f":orange-badge[⚠ EARNINGS IN {_tr_earn.get('days_away')}D ({_tr_earn.get('earnings_date')})]")
+                    with c_tb:
+                        with st.container(horizontal=True):
+                            if st.button("Chart", key=f"tr_chart_{ev_tr['id']}", icon=":material/candlestick_chart:"):
+                                _set_deep_dive_target(
+                                    ev_tr["symbol"],
+                                    ev_tr.get("asset_type", "STOCK"),
+                                    int(ev_tr.get("ema_period", 200)),
+                                )
+                                st.toast(f"Loaded {ev_tr['symbol']} with Habit D lines in Deep-Dive.")
+                            if st.button("Delete", key=f"tr_del_{ev_tr['id']}", icon=":material/delete:"):
+                                try:
+                                    delete_trade(ev_tr["id"])
+                                    st.rerun()
+                                except TradesFileCorruptedError as exc:
+                                    st.error(f"Could not delete trade because `data/my_trades.json` is damaged: {exc}")
+
+                    if ev_tr["status_tone"] == "green":
+                        st.success(f"**Next Action:** {ev_tr['next_instruction']}")
+                    elif ev_tr["status_tone"] == "red":
+                        st.error(f"**Next Action:** {ev_tr['next_instruction']}")
+                    elif ev_tr["status_tone"] == "orange":
+                        st.warning(f"**Next Action:** {ev_tr['next_instruction']}")
+                    else:
+                        st.info(f"**Next Action:** {ev_tr['next_instruction']}")
+
+                    _tr_bp = float(ev_tr.get("buy_price") or 0.0)
+                    _tr_cap = float(ev_tr.get("capital_inr") or 250000.0)
+                    _tr_tot_qty = int(ev_tr.get("total_qty") or (int(_tr_cap // _tr_bp) if (_tr_cap > 0 and _tr_bp > 0) else 0))
+                    _tr_half_qty = int(ev_tr.get("half_qty") or (max(1, _tr_tot_qty // 2) if _tr_tot_qty > 0 else 0))
+                    _tr_rem_qty = int(ev_tr.get("rem_qty") or max(0, _tr_tot_qty - _tr_half_qty))
+                    _tr_cat_pct = float(ev_tr.get("cat_sl_pct") or (28.0 if ev_tr.get("playbook_key") == "MIDCAP_150" else 25.0))
+                    _tr_cat_trig = float(ev_tr.get("cat_trigger_px") or round(_tr_bp * (1.0 - _tr_cat_pct / 100.0), 2))
+                    _tr_cat_lim = float(ev_tr.get("cat_limit_px") or round(_tr_cat_trig * 0.98, 2))
+                    with st.container(horizontal=True):
+                        st.metric("Buy Price", f"₹{_tr_bp:,.2f}", f"Date: {ev_tr.get('buy_date', '')}", border=True)
+                        st.metric("Latest Close", f"₹{float(ev_tr.get('current_px') or _tr_bp):,.2f}", f"{float(ev_tr.get('unrealized_pct') or 0.0):+.2f}%", border=True)
+                        st.metric("Peak Since Buy", f"₹{float(ev_tr.get('peak_high') or _tr_bp):,.2f}", border=True)
+                        if not ev_tr.get("half_booked"):
+                            st.metric(f"Step 1 Target (+{_tr_s1:.0f}%)", f"₹{float(ev_tr.get('step1_target_px') or 0.0):,.2f}", f"GTT Sell {_tr_half_qty} sh", border=True)
+                            st.metric("Initial SL (Fri Close)", f"< ₹{float(ev_tr.get('active_sl') or 0.0):,.2f}", "NOT broker intraday", border=True)
                             st.metric(
-                                f"{p}W EMA",
-                                f"{last_row[f'EMA_{p}']:,.2f}",
-                                f"{last_row[f'Dist_{p}_Pct']:+.2f}% away",
+                                f"Catastrophe GTT (-{_tr_cat_pct:.0f}%)",
+                                f"₹{_tr_cat_trig:,.2f}",
+                                f"Lim ₹{_tr_cat_lim:,.2f} · {_tr_tot_qty} sh",
+                                delta_color="off",
+                                delta_arrow="off",
                                 border=True,
                             )
                         else:
-                            st.metric(f"{p}W EMA", "N/A", f"Need {p}W (has {meta['total_weeks']}W)", border=True)
-                    rsi_disp = f"{last_row['RSI_14']:.1f}" if pd.notna(last_row.get("RSI_14")) else "NA"
-                    rvol_disp = f"{last_row['RVOL_Adj']:.2f}x" if (meta["has_volume"] and pd.notna(last_row.get("RVOL_Adj"))) else "No-Vol Mode"
-                    st.metric("14W RSI / RVOL", f"{rsi_disp} / {rvol_disp}", border=True)
+                            st.metric("50% Booked At", f"₹{float(ev_tr.get('half_booked_price') or ev_tr.get('step1_target_px') or 0.0):,.2f}", f"Cancel old {_tr_tot_qty}-sh GTT", border=True)
+                            st.metric(f"Trail SL (-{_tr_tr:.0f}% Peak)", f"< ₹{float(ev_tr.get('active_sl') or _tr_bp):,.2f}", f"Floor ₹{_tr_bp:,.2f} · {_tr_rem_qty} sh", border=True)
+                        st.metric("Est. Post-Tax P&L", f"₹{float(ev_tr.get('est_net_inr') or 0.0):+,.0f}", f"{float(ev_tr.get('post_tax_pct') or 0.0):+.2f}%", border=True)
 
-                # Plain-English Verdict & Story Card (when inside zone / extension / near-miss)
-                ev = dd_data.get("alert_eval")
-                if ev:
-                    with st.container(border=True):
+                    if ev_tr.get("cat_gtt_status") == "CANCEL_OR_HALVE":
+                        st.warning(f"**Broker GTT Action Required:** {ev_tr['cat_gtt_guide']}")
+                    elif ev_tr.get("cat_gtt_guide"):
+                        st.caption(f"🛡️ **{ev_tr['cat_gtt_guide']}**")
+
+                    if not ev_tr.get("invalid_trade"):
                         with st.container(horizontal=True):
-                            st.subheader(f"{ev['symbol']} · {ev['ema_hit']} EMA")
-                            st.markdown(_verdict_badge_label(ev["verdict"]))
-                            if ev.get("pattern_tier"):
-                                st.markdown(_pattern_badge_label(ev["pattern_tier"]))
-                            if ev.get("is_sniper"):
-                                st.markdown(":violet-badge[200W Bull-Stack Sniper]")
-                            bt_lbl_dd = ev.get("rule_backtest_label")
-                            bt_part_dd = f" · 10Y Rule Win: **{bt_lbl_dd}**" if bt_lbl_dd else ""
-                            st.markdown(f"**Score: {ev['conviction_score']}%**{bt_part_dd} · `{ev['signal_status']}`")
-                        _render_should_buy_box(ev)
-                        c_dd1, c_dd2 = st.columns(2)
-                        with c_dd1:
-                            st.markdown("**What the Chart Shows Now**")
-                            st.markdown(f"- {ev.get('simple_trend', '')}")
-                            st.markdown(f"- {ev.get('simple_touch_line', '')}")
-                            st.markdown(f"- **{ev.get('expected_outcome_line', '')}**")
-                            st.markdown(f"- **Safe Stop-Loss:** Weekly close below `{ev['invalidation_px']:,.2f}`")
-                        with c_dd2:
-                            st.markdown(f"**Past Track Record on {ev['ema_hit']} EMA**")
-                            st.markdown(f"**{ev.get('simple_history_headline', '')}**")
-                            for b in (ev.get("simple_history_bullets") or [])[:5]:
-                                st.markdown(f"- {b}")
-                        if ev.get("score_breakdown"):
-                            with st.expander(f"Where the {ev['conviction_score']}% Score Comes From"):
-                                st.dataframe(pd.DataFrame(ev["score_breakdown"]), hide_index=True)
-                        with st.container(horizontal=True):
-                            st.caption(f"Execution Plan: {ev['profit_guidance']}")
-                            if ("BUY" in ev["verdict"] or ev["verdict"] == "LIVE WATCH") and st.button(
-                                "Track Buy (Habit D)",
-                                key=f"dd_track_{ev['symbol']}",
-                                icon=":material/add_task:",
-                            ):
-                                _track_trade_dialog(
-                                    {
-                                        "symbol": ev["symbol"],
-                                        "buy_price": float(ev["close"]),
-                                        "initial_sl": float(ev["invalidation_px"]),
-                                        "asset_type": ev.get("asset_type", "STOCK"),
-                                        "ema_period": int(ev["ema_period"]),
-                                    }
+                            if not ev_tr.get("half_booked"):
+                                with st.popover(f"Mark 50% Booked (+{_tr_s1:.0f}%)", icon=":material/check_circle:"):
+                                    b1_px_in = st.number_input(
+                                        "Sell Price for First 50% (₹)",
+                                        min_value=0.01,
+                                        value=max(0.01, float(ev_tr["current_px"] if ev_tr["current_px"] >= ev_tr["step1_target_px"] else ev_tr["step1_target_px"])),
+                                        key=f"b1_px_{ev_tr['id']}",
+                                    )
+                                    if st.button("Confirm 50% Booked", type="primary", key=f"b1_go_{ev_tr['id']}"):
+                                        try:
+                                            mark_half_booked(ev_tr["id"], booked_price=b1_px_in)
+                                            st.toast(f"Moved {ev_tr['symbol']} to Phase 2 (Risk-Free Trailing)!")
+                                            st.rerun()
+                                        except TradesFileCorruptedError as exc:
+                                            st.error(f"Could not update trade because `data/my_trades.json` is damaged: {exc}")
+                            with st.popover("Close Remaining / Full Trade", icon=":material/done_all:"):
+                                ex_px_in = st.number_input(
+                                    "Final Exit Price (₹)",
+                                    min_value=0.01,
+                                    value=max(0.01, float(ev_tr["current_px"])),
+                                    key=f"ex_px_{ev_tr['id']}",
                                 )
-                else:
-                    st.info(
-                        f"{dd_identifier} is currently outside ±{zone_pct:.1f}% of all eligible EMAs and not in a violent profit-booking climax. "
-                        f"You can still inspect its full historical touch behavior below."
-                    )
+                                if st.button("Confirm Exit", type="primary", key=f"ex_go_{ev_tr['id']}"):
+                                    try:
+                                        close_trade(ev_tr["id"], exit_price=ex_px_in)
+                                        st.toast(f"Closed {ev_tr['symbol']} trade.")
+                                        st.rerun()
+                                    except TradesFileCorruptedError as exc:
+                                        st.error(f"Could not close trade because `data/my_trades.json` is damaged: {exc}")
+        else:
+            st.info("No open Habit D trades tracked yet. Click **Track Buy** on any scanner card or use **+ Log a New Trade Manually** above.")
 
-                # Focus EMA check
-                focus_ema = dd_ema if dd_ema in eligible else (eligible[0] if eligible else 50)
-                ep_bundle = dd_data["episodes_by_ema"].get(focus_ema, {"last_3_episodes": [], "completed_episodes": [], "active_episode": None, "touch_fatigue_3y": 0})
-                completed_eps = [e.to_dict() for e in ep_bundle.get("completed_episodes", [])]
-                last_3_eps = [e.to_dict() for e in ep_bundle.get("last_3_episodes", [])]
+        if closed_trades:
+            with st.expander(f"Closed Trades History ({len(closed_trades)})"):
+                closed_eval = [evaluate_habit_d_trade(t, pd.DataFrame()) for t in closed_trades]
+                c_df = pd.DataFrame(closed_eval)
+                show_c = ["symbol", "buy_date", "buy_price", "half_booked", "half_booked_price", "exit_date", "exit_price", "unrealized_pct", "post_tax_pct", "est_net_inr", "tax_tier"]
+                st.dataframe(c_df[[c for c in show_c if c in c_df.columns]], hide_index=True)
 
-                # Habit D overlay lines from Open Tracked Trade (priority) or active Buy eval
-                hd_levels: dict[str, Any] | None = None
-                open_match = [t for t in _safe_load_trades_ui() if t.get("status") != "CLOSED" and t.get("symbol") == dd_identifier]
-                if open_match:
-                    ev_tr = evaluate_habit_d_trade(open_match[-1], wdf)
-                    hd_levels = {
-                        "entry_px": ev_tr["buy_price"],
-                        "step1_px": None if ev_tr.get("half_booked") else ev_tr["step1_target_px"],
-                        "step1_pct": ev_tr.get("step1_pct", HABIT_D_STEP1_PCT),
-                        "sl_px": ev_tr["active_sl"],
-                        "sl_label": f"Trail SL (-{ev_tr.get('trail_pct', HABIT_D_TRAIL_PCT):.0f}%)" if ev_tr.get("half_booked") else "Initial SL",
-                    }
-                elif ev and ("BUY" in ev["verdict"] or ev["verdict"] == "LIVE WATCH"):
-                    hd_levels = {
-                        "entry_px": ev["close"],
-                        "step1_px": ev.get("habit_d_step1_px") or round(float(ev["close"]) * (1.0 + float(active_profile["step1_pct"]) / 100.0), 2),
-                        "step1_pct": float(ev.get("habit_d_step1_pct") or active_profile["step1_pct"]),
-                        "sl_px": ev["invalidation_px"],
-                        "sl_label": "Planned SL",
-                    }
+        with st.expander("Broker GTT, Limit Buffer & Warning Badge Playbook (Zerodha / Dhan)", icon=":material/shield:"):
+            st.markdown(
+                "- **Catastrophe GTT (`-25%` Large-Cap / `-28%` Midcap 150):** Your normal Initial SL is checked **only on Friday close** (`3:15–3:25 PM`). Place an emergency Catastrophe Sell GTT (`100%` shares) at `-25%` (`N50/Next50`) or `-28%` (`Midcap 150`) to cap black-swan mid-week crashes without causing whipsaws.\n"
+                "- **Use `-2%` Limit Buffer (or Market MPP):** Never set `Trigger = Limit` on a Sell GTT—during a fast 9:15 AM gap-down, set `Limit = Trigger × 0.98` (~2% below Trigger) so NSE fills at the best available price instead of leaving the order unexecuted.\n"
+                "- **Cancel / Halve Immediately After Step-1 (`+12% / +13%`):** Brokers do not reduce your separate 100% Catastrophe GTT when your 50% Step-1 GTT fills. As soon as you click **Mark 50% Booked**, **cancel** the old 100% Catastrophe GTT (your remaining 50% is now trailing risk-free at `Cost`), preventing short-delivery auction penalties.\n"
+                "- **Corporate Actions (Splits / Bonuses / Demergers):** Zerodha & Dhan auto-cancel GTTs on ex-date—re-place your adjusted Step-1 GTT (`qty × split ratio`, `target ÷ ratio`).\n"
+                "- **Informational Warning Badges (Do NOT Blindly Block):** `⚠ EARNINGS IN ≤7D` → prefer clean Fresh Sector first or deploy 50% now + 50% next Friday · `⚠ Wide SL (>15%)` → strong EMA bounces (use 75% size only if uncomfortable) · `⚠ Gap Week` → check NSE news for 60s (take broad market panic normally, skip fraud/auditor shocks)."
+            )
 
-                fig = _build_deep_dive_chart(dd_identifier, wdf, focus_ema, completed_eps, zone_pct, habit_d_levels=hd_levels)
-                st.plotly_chart(fig, config={"scrollZoom": False})
 
-                # Conclusion 1 Table
-                st.subheader(f"What Happened Earlier Whenever {dd_identifier} Touched the {focus_ema}W EMA")
-                if ep_bundle.get("active_episode"):
-                    act = ep_bundle["active_episode"]
-                    st.info(
-                        f"Ongoing touch started {act['start_date']} ({act['weeks_in_zone']} weeks ago) — "
-                        f"Gain so far: {act['mfe_so_far_pct']:+.1f}%, Max dip so far: {act['mae_so_far_pct']:+.1f}%."
-                    )
-                if last_3_eps:
-                    ep_df = pd.DataFrame(completed_eps[::-1])
-                    cols = [
-                        "touch_date", "touch_close", "ema_at_touch", "prior_trend",
-                        "mfe_pct", "mae_pct", "return_to_ema_pct", "retouch_date",
-                        "weeks_elapsed", "rsi_at_touch", "rvol_at_touch", "outcome",
-                    ]
-                    st.dataframe(
-                        ep_df[[c for c in cols if c in ep_df.columns]],
-                        hide_index=True,
-                        column_config={
-                            "touch_date": "Touch Date",
-                            "touch_close": st.column_config.NumberColumn("Price at Touch", format="%.2f"),
-                            "ema_at_touch": st.column_config.NumberColumn(f"{focus_ema}W EMA", format="%.2f"),
-                            "prior_trend": "Trend Before Touch",
-                            "mfe_pct": st.column_config.NumberColumn("Max Rebound %", format="%+.1f%%"),
-                            "mae_pct": st.column_config.NumberColumn("Worst Dip First %", format="%+.1f%%"),
-                            "return_to_ema_pct": st.column_config.NumberColumn("Drop Back to EMA %", format="%+.1f%%"),
-                            "retouch_date": "Next Touch Date",
-                            "weeks_elapsed": "Weeks",
-                            "rsi_at_touch": st.column_config.NumberColumn("14W RSI", format="%.1f"),
-                            "rvol_at_touch": st.column_config.NumberColumn("Volume vs Avg", format="%.2fx"),
-                            "outcome": "Result",
-                        },
-                    )
-                else:
-                    st.caption(f"No completed touch cycles found yet on {focus_ema}W EMA for {dd_identifier}.")
+    # SUB-TAB 4: PORTFOLIO, XIRR, TAX & BROKERAGE (DHAN PERSONAL)
+    elif _stk_subtab == "Portfolio, XIRR, Tax & Brokerage":
+        render_stock_portfolio_subtab(
+            playbook_key=_active_pk,
+            all_trades=_stk_all_trades,
+            fallback_pool_inr=_stk_budget_fb,
+        )
 
 
 # ===========================================================================
-# TAB 3: BACKTEST & ACCURACY VALIDATION LAB
+# TAB 2: ETF ROTATION PLAYBOOK (ZERODHA HUF — ALL-32 · POOL / 4 · RIDE 50W)
+# ===========================================================================
+with tab_etf:
+    render_etf_rotation_tab()
+
+
+# ===========================================================================
+# TAB 3: BACKTEST & ACCURACY LAB (+ LEGACY RESEARCH INDEX RADAR)
 # ===========================================================================
 with tab_bt:
     st.subheader("Empirical Strategy Accuracy Lab (Full Technical 5-Pillar Backtest)")
@@ -1852,305 +2198,83 @@ with tab_bt:
             st.info("No historical episodes matched the selected RSI/RVOL/Trend filters.")
 
 
-# ===========================================================================
-# TAB 4: MY OPEN TRADES (HABIT D TRAILING TRACKER)
-# ===========================================================================
-with tab_trades:
-    _sleeve_opts = {
-        "LARGE_NEXT50": "NIFTY 50 / Next 50 (NIFTYBEES · Pool ÷ 4 · +12% / -15%)",
-        "MIDCAP_150": "NIFTY MIDCAP 150 (MID150BEES · Pool ÷ 5 · +13% / -20%)",
-    }
-    _tab_pb_choice = st.segmented_control(
-        "Playbook Sleeve View",
-        options=["LARGE_NEXT50", "MIDCAP_150", "ALL"],
-        format_func=lambda k: _sleeve_opts.get(k, "All Open Trades"),
-        default=_pb_key,
-        key="tab_trades_sleeve_filter",
-    )
-    _view_pb = _tab_pb_choice if _tab_pb_choice in STRATEGY_PROFILES else _pb_key
-    _view_prof = STRATEGY_PROFILES[_view_pb]
-    _v_s1 = float(_view_prof["step1_pct"])
-    _v_tr = float(_view_prof["trail_pct"])
-    _v_div = int(_view_prof["pool_divisor"])
-    _v_idle = str(_view_prof["idle_vehicle"])
+    with st.expander("Legacy NSE Indices Radar (Research Explorer — separate from ETF Rotation)", icon=":material/explore:"):
+        st.caption("Note: For actual ETF trading & alerts, use the **ETF Rotation (All-32 · Pool ÷ 4)** tab (which runs strictly on your locked Ride 50W rules).")
+        # NSE INDICES RADAR
+        col_i1, col_i2 = st.columns([3, 1], vertical_alignment="bottom")
+        with col_i1:
+            idx_scope = st.segmented_control(
+                "NSE Index Universe",
+                options=["CORE (~34 Broad + Sector + Thematic)", "ALL (~139 Listed NSE Indices)"],
+                default="CORE (~34 Broad + Sector + Thematic)",
+            )
+        with col_i2:
+            run_idx_btn = st.button("Scan NSE Indices", type="primary", icon=":material/play_arrow:", width="stretch")
 
-    st.subheader(f"My Trades — {_view_prof['label']} (Book 50% at +{_v_s1:.0f}% · Trail -{_v_tr:.0f}% Peak · Pool ÷ {_v_div})")
-    st.caption(
-        "Log your actual buy price here (or click **Track Buy** on any scanner card). "
-        f"Before `+{_v_s1:.0f}%` hits, Initial SL (`min(EMA × 0.965, max(EMA - 1×ATR_14, Touch_Low × 0.99))`) is checked **strictly on Friday Weekly Closes**. "
-        f"Once `+{_v_s1:.0f}%` hits, book 50%, rotate half cash back into `{_v_idle}`, "
-        f"raise your weekly-close trailing stop (`max(Buy Price, Peak × {1.0 - _v_tr / 100.0:.2f})`), "
-        "and hold past `365` days for the `20% STCG → 12.5% LTCG` tax drop."
-    )
+        if run_idx_btn:
+            scope_key = "ALL" if (idx_scope and idx_scope.startswith("ALL")) else "CORE"
+            prog = st.progress(0, text="Fetching NSE Indices historical OHLC & turnover...")
 
-    if is_github_sync_enabled():
-        with st.container(horizontal=True, vertical_alignment="center"):
-            st.badge("GitHub Cloud Sync ON", color="green", icon=":material/cloud_done:")
-            if st.button("Pull from GitHub", key="tab4_gh_pull", icon=":material/cloud_download:"):
-                ok_gh, msg_gh = sync_all_from_github()
-                st.session_state["gh_last_sync_status"] = (ok_gh, msg_gh)
-                st.rerun()
-            if st.button("Push to GitHub", key="tab4_gh_push", icon=":material/cloud_upload:"):
-                ok_gh, msg_gh = push_all_to_github()
-                st.session_state["gh_last_sync_status"] = (ok_gh, msg_gh)
-                st.rerun()
-            _last_gh = st.session_state.get("gh_last_sync_status")
-            if _last_gh:
-                st.caption(("✅ " if _last_gh[0] else "⚠️ ") + str(_last_gh[1]))
-    else:
-        st.caption(
-            "Cloud Persistence: Local JSON mode. To auto-save edits across free Streamlit Cloud restarts and sync with your Friday Telegram bot, add your GitHub Repo + PAT in Tab 5."
-        )
+            def _on_idx_prog(done: int, total: int, name: str) -> None:
+                prog.progress(min(done / max(total, 1), 1.0), text=f"Analyzing {name} ({done}/{total})...")
 
-    _tab_budget = load_portfolio_budget(playbook_key=_view_pb)
-    _all_trades_tmp = _safe_load_trades_ui()
-    if st.session_state.get("trades_file_corrupted"):
-        st.error("Portfolio summary and sizing are paused because `data/my_trades.json` is damaged. Use **Pull from GitHub** in Tab 5 or repair the file.")
-        _open_tmp = []
-        _tab_slot_summary = {
-            "effective_pool_inr": 0.0,
-            "realized_pnl_inr": 0.0,
-            "trade_size_inr": 0.0,
-            "deployed_inr": 0.0,
-            "open_count": 0,
-            "available_cash_inr": 0.0,
-            "full_slots_free": 0,
-            "held_sectors": [],
-        }
-    else:
-        if _tab_pb_choice == "ALL":
-            _open_tmp = [t for t in _all_trades_tmp if t.get("status") != "CLOSED"]
-        else:
-            _open_tmp = [t for t in _all_trades_tmp if t.get("status") != "CLOSED" and str(t.get("playbook_key") or "LARGE_NEXT50") == _view_pb]
-        _, _tab_slot_summary = allocate_sniper_slots(
-            [],
-            _all_trades_tmp,
-            float(_tab_budget["total_pool_inr"]),
-            divisor=_v_div,
-            sniper_only=True,
-            compound_realized_pnl=True,
-            playbook_key=_view_pb,
-        )
+            idx_res = scan_nse_indices(
+                index_scope=scope_key,
+                zone_pct=zone_pct,
+                min_swing_away_pct=min_swing_pct,
+                scan_mode=scan_mode or "HYBRID",
+                include_atr_near_miss=include_atr_near,
+                enable_profit_radar=enable_profit_radar,
+                force_refresh=force_refresh,
+                progress_cb=_on_idx_prog,
+            )
+            prog.empty()
+            st.session_state["index_scan_result"] = idx_res
 
-    if not st.session_state.get("trades_file_corrupted"):
-        with st.container(border=True):
+        idx_res = st.session_state.get("index_scan_result")
+        if idx_res:
+            idx_alerts = idx_res["alerts"]
             with st.container(horizontal=True):
-                _pnl_note = f" (Realized: ₹{_tab_slot_summary['realized_pnl_inr']:+,.0f})" if _tab_slot_summary.get("realized_pnl_inr") else f"Pool ÷ {_v_div}"
-                st.metric(f"{_v_idle} Effective Pool", f"₹{_tab_slot_summary['effective_pool_inr']:,.0f}", _pnl_note, border=True)
-                st.metric(f"Target Slot ({round(100/_v_div)}%)", f"₹{_tab_slot_summary['trade_size_inr']:,.0f}", border=True)
-                st.metric("Active Stock Risk", f"₹{_tab_slot_summary['deployed_inr']:,.0f}", f"{_tab_slot_summary['open_count']} open trade(s)", border=True)
+                st.metric("Indices Scanned", idx_res["total_scanned"], border=True)
+                st.metric("Indices at EMA / Climax", len(idx_alerts), border=True)
                 st.metric(
-                    f"Idle Pool ({_v_idle})",
-                    f"₹{_tab_slot_summary['available_cash_inr']:,.0f}",
-                    f"{_tab_slot_summary['full_slots_free']} full slot(s) ready",
+                    "Bullish Index Setups",
+                    sum(1 for a in idx_alerts if "BUY" in a["verdict"] or a["verdict"] == "LIVE WATCH"),
                     border=True,
                 )
-            _sec_held_list = ", ".join(_tab_slot_summary["held_sectors"]) if _tab_slot_summary["held_sectors"] else "None"
-            st.caption(
-                f"**4 Slot Priority Rules ({_view_prof['label']} · `{_v_idle}`):** "
-                f"(1) Max `Pool ÷ {_v_div}` per stock — rotate profits back to `{_v_idle}` when 50% books at `+{_v_s1:.0f}%` · "
-                f"(2) Never double-buy an already open stock · "
-                f"(3) Prefer a **Fresh Sector** over already-held sectors (`{_sec_held_list}`) · "
-                f"(4) Tie-break by Setup Score + Delivery `≥50%`."
-            )
 
-    with st.expander(f"+ Log a New Trade Manually ({_view_prof['label']})"):
-        master_df_tr = _cached_equity_master()
-        _def_m_cap = float(_tab_slot_summary["trade_size_inr"] or 250000.0)
-        with st.form("manual_add_trade_form"):
-            c_m1, c_m2, c_m3, c_m4 = st.columns(4)
-            with c_m1:
-                if not master_df_tr.empty:
-                    syms_tr = sorted(master_df_tr["symbol"].dropna().unique().tolist())
-                    m_sym = st.selectbox("Symbol", options=syms_tr, index=syms_tr.index("TATASTEEL") if "TATASTEEL" in syms_tr else 0)
-                else:
-                    m_sym = st.text_input("Symbol", value="TATASTEEL").strip().upper()
-                m_ema = st.selectbox("Setup EMA", options=[200, 100, 50], index=0)
-            with c_m2:
-                m_px = st.number_input("Buy Price (₹)", min_value=0.01, value=160.0, step=0.5)
-                m_dt = st.date_input("Buy Date", value=date.today())
-            with c_m3:
-                m_sl = st.number_input("Initial SL (Weekly Close < ₹)", min_value=0.01, value=152.0, step=0.5)
-                m_cap = st.number_input("Capital Deployed (₹)", min_value=1000.0, value=_def_m_cap, step=10000.0)
-            with c_m4:
-                m_pb = st.selectbox(
-                    "Playbook Sleeve",
-                    options=["LARGE_NEXT50", "MIDCAP_150"],
-                    index=0 if _view_pb == "LARGE_NEXT50" else 1,
-                    format_func=lambda k: STRATEGY_PROFILES[k]["label"],
-                )
-                m_note = st.text_input("Notes", value="")
-            if st.form_submit_button("Add Trade to Tracker", type="primary", icon=":material/add_task:"):
-                _chosen_m_prof = STRATEGY_PROFILES[m_pb]
-                add_trade(
-                    symbol=m_sym,
-                    buy_price=m_px,
-                    initial_sl=m_sl,
-                    buy_date=m_dt.isoformat(),
-                    capital_inr=m_cap,
-                    asset_type="STOCK",
-                    ema_period=int(m_ema),
-                    notes=m_note,
-                    playbook_key=m_pb,
-                    step1_pct=float(_chosen_m_prof["step1_pct"]),
-                    trail_pct=float(_chosen_m_prof["trail_pct"]),
-                    idle_vehicle=str(_chosen_m_prof["idle_vehicle"]),
-                )
-                st.success(f"Added {m_sym} at ₹{m_px:,.2f} (₹{m_cap:,.0f}) under {_chosen_m_prof['label']}.")
-                st.rerun()
-
-    all_trades = _all_trades_tmp
-    open_trades = _open_tmp
-    closed_trades = [t for t in all_trades if t.get("status") == "CLOSED"]
-
-    if open_trades:
-        evaluated_open: list[dict[str, Any]] = []
-        for tr in open_trades:
-            w_tr = load_trade_weekly_df(tr["symbol"], tr.get("asset_type", "STOCK"))
-            evaluated_open.append(evaluate_habit_d_trade(tr, w_tr))
-
-        phase1_cnt = sum(1 for x in evaluated_open if not x.get("half_booked"))
-        phase2_cnt = sum(1 for x in evaluated_open if x.get("half_booked"))
-        action_cnt = sum(
-            1
-            for x in evaluated_open
-            if any(k in x["action_status"] for k in ("BOOK 50%", "EXIT", "WATCH FRIDAY"))
-        )
-        with st.container(horizontal=True):
-            st.metric("Open Trades", len(evaluated_open), border=True)
-            st.metric(f"Phase 1 (Waiting +{_v_s1:.0f}%)", phase1_cnt, border=True)
-            st.metric("Phase 2 (Trailing Risk-Free)", phase2_cnt, border=True)
-            st.metric("Action Needed Now", action_cnt, border=True)
-
-        if st.button("Send Habit D Trade Alerts to Telegram", icon=":material/send:", key="send_habit_d_tg"):
-            ok_hd, msg_hd = send_habit_d_telegram_alerts(evaluated_open, st.session_state["alert_settings"])
-            st.success(msg_hd) if ok_hd else st.error(msg_hd)
-
-        for ev_tr in evaluated_open:
-            _tr_s1 = float(ev_tr.get("step1_pct") or _v_s1)
-            _tr_tr = float(ev_tr.get("trail_pct") or _v_tr)
-            _tr_pb_lbl = "Midcap 150" if ev_tr.get("playbook_key") == "MIDCAP_150" else "N50/Next50"
-            with st.container(border=True):
-                c_th, c_tb = st.columns([4.2, 1.8], vertical_alignment="center")
-                with c_th:
-                    with st.container(horizontal=True):
-                        st.markdown(f"### {ev_tr['symbol']} · {ev_tr.get('ema_period', 200)}W Setup")
-                        tone = ev_tr["status_tone"]
-                        st.markdown(f":{tone}-badge[{ev_tr['action_status']}]")
-                        st.markdown(f":blue-badge[{_tr_pb_lbl} · +{_tr_s1:.0f}%/-{_tr_tr:.0f}%]")
-                        st.markdown(f":gray-badge[{ev_tr['tax_tier']} · {ev_tr['ltcg_progress']}]")
-                        if not ev_tr.get("half_booked") and ev_tr.get("asset_type", "STOCK") == "STOCK":
-                            _tr_earn = fetch_upcoming_earnings_info(ev_tr["symbol"])
-                            if _tr_earn.get("earnings_within_7d"):
-                                st.markdown(f":orange-badge[⚠ EARNINGS IN {_tr_earn.get('days_away')}D ({_tr_earn.get('earnings_date')})]")
-                with c_tb:
-                    with st.container(horizontal=True):
-                        if st.button("Chart", key=f"tr_chart_{ev_tr['id']}", icon=":material/candlestick_chart:"):
-                            _set_deep_dive_target(
-                                ev_tr["symbol"],
-                                ev_tr.get("asset_type", "STOCK"),
-                                int(ev_tr.get("ema_period", 200)),
-                            )
-                            st.toast(f"Loaded {ev_tr['symbol']} with Habit D lines in Deep-Dive.")
-                        if st.button("Delete", key=f"tr_del_{ev_tr['id']}", icon=":material/delete:"):
-                            delete_trade(ev_tr["id"])
-                            st.rerun()
-
-                if ev_tr["status_tone"] == "green":
-                    st.success(f"**Next Action:** {ev_tr['next_instruction']}")
-                elif ev_tr["status_tone"] == "red":
-                    st.error(f"**Next Action:** {ev_tr['next_instruction']}")
-                elif ev_tr["status_tone"] == "orange":
-                    st.warning(f"**Next Action:** {ev_tr['next_instruction']}")
-                else:
-                    st.info(f"**Next Action:** {ev_tr['next_instruction']}")
-
-                _tr_bp = float(ev_tr.get("buy_price") or 0.0)
-                _tr_cap = float(ev_tr.get("capital_inr") or 250000.0)
-                _tr_tot_qty = int(ev_tr.get("total_qty") or (int(_tr_cap // _tr_bp) if (_tr_cap > 0 and _tr_bp > 0) else 0))
-                _tr_half_qty = int(ev_tr.get("half_qty") or (max(1, _tr_tot_qty // 2) if _tr_tot_qty > 0 else 0))
-                _tr_rem_qty = int(ev_tr.get("rem_qty") or max(0, _tr_tot_qty - _tr_half_qty))
-                _tr_cat_pct = float(ev_tr.get("cat_sl_pct") or (28.0 if ev_tr.get("playbook_key") == "MIDCAP_150" else 25.0))
-                _tr_cat_trig = float(ev_tr.get("cat_trigger_px") or round(_tr_bp * (1.0 - _tr_cat_pct / 100.0), 2))
-                _tr_cat_lim = float(ev_tr.get("cat_limit_px") or round(_tr_cat_trig * 0.98, 2))
+            if idx_alerts:
                 with st.container(horizontal=True):
-                    st.metric("Buy Price", f"₹{_tr_bp:,.2f}", f"Date: {ev_tr.get('buy_date', '')}", border=True)
-                    st.metric("Latest Close", f"₹{float(ev_tr.get('current_px') or _tr_bp):,.2f}", f"{float(ev_tr.get('unrealized_pct') or 0.0):+.2f}%", border=True)
-                    st.metric("Peak Since Buy", f"₹{float(ev_tr.get('peak_high') or _tr_bp):,.2f}", border=True)
-                    if not ev_tr.get("half_booked"):
-                        st.metric(f"Step 1 Target (+{_tr_s1:.0f}%)", f"₹{float(ev_tr.get('step1_target_px') or 0.0):,.2f}", f"GTT Sell {_tr_half_qty} sh", border=True)
-                        st.metric("Initial SL (Fri Close)", f"< ₹{float(ev_tr.get('active_sl') or 0.0):,.2f}", "NOT broker intraday", border=True)
-                        st.metric(
-                            f"Catastrophe GTT (-{_tr_cat_pct:.0f}%)",
-                            f"₹{_tr_cat_trig:,.2f}",
-                            f"Lim ₹{_tr_cat_lim:,.2f} · {_tr_tot_qty} sh",
-                            delta_color="off",
-                            delta_arrow="off",
-                            border=True,
-                        )
-                    else:
-                        st.metric("50% Booked At", f"₹{float(ev_tr.get('half_booked_price') or ev_tr.get('step1_target_px') or 0.0):,.2f}", f"Cancel old {_tr_tot_qty}-sh GTT", border=True)
-                        st.metric(f"Trail SL (-{_tr_tr:.0f}% Peak)", f"< ₹{float(ev_tr.get('active_sl') or _tr_bp):,.2f}", f"Floor ₹{_tr_bp:,.2f} · {_tr_rem_qty} sh", border=True)
-                    st.metric("Est. Post-Tax P&L", f"₹{float(ev_tr.get('est_net_inr') or 0.0):+,.0f}", f"{float(ev_tr.get('post_tax_pct') or 0.0):+.2f}%", border=True)
+                    if st.button("Send Index Alerts to Telegram", icon=":material/send:"):
+                        s = st.session_state["alert_settings"]
+                        ok, msg = send_telegram_alerts("NSE INDICES RADAR", filter_alerts_for_dispatch(idx_alerts, s), s, idx_res.get("nifty_regime"))
+                        st.success(msg) if ok else st.error(msg)
+                    if st.button("Send Index Digest Email", icon=":material/mail:"):
+                        s = st.session_state["alert_settings"]
+                        ok, msg = send_email_alerts("NSE INDICES RADAR", filter_alerts_for_dispatch(idx_alerts, s), s, idx_res.get("nifty_regime"))
+                        st.success(msg) if ok else st.error(msg)
 
-                if ev_tr.get("cat_gtt_status") == "CANCEL_OR_HALVE":
-                    st.warning(f"**Broker GTT Action Required:** {ev_tr['cat_gtt_guide']}")
-                elif ev_tr.get("cat_gtt_guide"):
-                    st.caption(f"🛡️ **{ev_tr['cat_gtt_guide']}**")
+            _render_alerts_table(idx_alerts, key_prefix="index_scan", asset_type="INDEX")
 
-                with st.container(horizontal=True):
-                    if not ev_tr.get("half_booked"):
-                        with st.popover(f"Mark 50% Booked (+{_tr_s1:.0f}%)", icon=":material/check_circle:"):
-                            b1_px_in = st.number_input(
-                                "Sell Price for First 50% (₹)",
-                                min_value=0.01,
-                                value=float(ev_tr["current_px"] if ev_tr["current_px"] >= ev_tr["step1_target_px"] else ev_tr["step1_target_px"]),
-                                key=f"b1_px_{ev_tr['id']}",
-                            )
-                            if st.button("Confirm 50% Booked", type="primary", key=f"b1_go_{ev_tr['id']}"):
-                                mark_half_booked(ev_tr["id"], booked_price=b1_px_in)
-                                st.toast(f"Moved {ev_tr['symbol']} to Phase 2 (Risk-Free Trailing)!")
-                                st.rerun()
-                    with st.popover("Close Remaining / Full Trade", icon=":material/done_all:"):
-                        ex_px_in = st.number_input(
-                            "Final Exit Price (₹)",
-                            min_value=0.01,
-                            value=float(ev_tr["current_px"]),
-                            key=f"ex_px_{ev_tr['id']}",
-                        )
-                        if st.button("Confirm Exit", type="primary", key=f"ex_go_{ev_tr['id']}"):
-                            close_trade(ev_tr["id"], exit_price=ex_px_in)
-                            st.toast(f"Closed {ev_tr['symbol']} trade.")
-                            st.rerun()
-    else:
-        st.info("No open Habit D trades tracked yet. Click **Track Buy** on any scanner card or use **+ Log a New Trade Manually** above.")
+            if idx_res.get("all_snapshots"):
+                with st.expander("All Scanned NSE Indices Distance Overview"):
+                    snap_df = pd.DataFrame(idx_res["all_snapshots"])
+                    st.dataframe(
+                        snap_df,
+                        hide_index=True,
+                        column_config={
+                            "dist_50_pct": st.column_config.NumberColumn("50W Dist%", format="%+.2f%%"),
+                            "dist_100_pct": st.column_config.NumberColumn("100W Dist%", format="%+.2f%%"),
+                            "dist_200_pct": st.column_config.NumberColumn("200W Dist%", format="%+.2f%%"),
+                            "rsi_14": st.column_config.NumberColumn("14W RSI", format="%.1f"),
+                            "rvol": st.column_config.NumberColumn("RVOL", format="%.2fx"),
+                        },
+                    )
 
-    if closed_trades:
-        with st.expander(f"Closed Trades History ({len(closed_trades)})"):
-            closed_eval = [evaluate_habit_d_trade(t, pd.DataFrame()) for t in closed_trades]
-            c_df = pd.DataFrame(closed_eval)
-            show_c = ["symbol", "buy_date", "buy_price", "half_booked", "half_booked_price", "exit_date", "exit_price", "unrealized_pct", "post_tax_pct", "est_net_inr", "tax_tier"]
-            st.dataframe(c_df[[c for c in show_c if c in c_df.columns]], hide_index=True)
-
-    with st.expander("Broker GTT, Limit Buffer & Warning Badge Playbook (Zerodha / Dhan)", icon=":material/shield:"):
-        st.markdown(
-            "- **Catastrophe GTT (`-25%` Large-Cap / `-28%` Midcap 150):** Your normal Initial SL is checked **only on Friday close** (`3:15–3:25 PM`). Place an emergency Catastrophe Sell GTT (`100%` shares) at `-25%` (`N50/Next50`) or `-28%` (`Midcap 150`) to cap black-swan mid-week crashes without causing whipsaws.\n"
-            "- **Use `-2%` Limit Buffer (or Market MPP):** Never set `Trigger = Limit` on a Sell GTT—during a fast 9:15 AM gap-down, set `Limit = Trigger × 0.98` (~2% below Trigger) so NSE fills at the best available price instead of leaving the order unexecuted.\n"
-            "- **Cancel / Halve Immediately After Step-1 (`+12% / +13%`):** Brokers do not reduce your separate 100% Catastrophe GTT when your 50% Step-1 GTT fills. As soon as you click **Mark 50% Booked**, **cancel** the old 100% Catastrophe GTT (your remaining 50% is now trailing risk-free at `Cost`), preventing short-delivery auction penalties.\n"
-            "- **Corporate Actions (Splits / Bonuses / Demergers):** Zerodha & Dhan auto-cancel GTTs on ex-date—re-place your adjusted Step-1 GTT (`qty × split ratio`, `target ÷ ratio`).\n"
-            "- **Informational Warning Badges (Do NOT Blindly Block):** `⚠ EARNINGS IN ≤7D` → prefer clean Fresh Sector first or deploy 50% now + 50% next Friday · `⚠ Wide SL (>15%)` → strong EMA bounces (use 75% size only if uncomfortable) · `⚠ Gap Week` → check NSE news for 60s (take broad market panic normally, skip fraud/auditor shocks)."
-        )
 
 
 # ===========================================================================
-# TAB 5: ETF ROTATION PLAYBOOK (ALL-32 · MTM POOL / 4 · RIDE 50W EMA)
-# ===========================================================================
-with tab_etf:
-    render_etf_rotation_tab()
-
-
-# ===========================================================================
-# TAB 6: IPO SYNC, CACHE, WATCHLIST & ALERT SETTINGS
+# TAB 4: SYNC, CACHE & ALERTS
 # ===========================================================================
 with tab_cfg:
     col_l, col_r = st.columns(2)

@@ -431,6 +431,10 @@ def _preserve_newer_valid_bars(fresh_df: pd.DataFrame, prev_df: pd.DataFrame) ->
     return pd.concat([fresh_df, newer]).sort_index()
 
 
+_REQUIRED_OHLC_COLS = {"Open", "High", "Low", "Close"}
+_REQUIRED_PATCH_COLS = {"symbol", "Date", "Open", "High", "Low", "Close", "Volume"}
+
+
 def _load_bhavcopy_ohlcv_patch() -> dict[str, pd.DataFrame]:
     """Load recent NSE Bhavcopy daily OHLCV bars to fill Yahoo late-night NaN tail gaps."""
     bhav_dir = DATA_DIR / "bhavcopy"
@@ -445,7 +449,9 @@ def _load_bhavcopy_ohlcv_patch() -> dict[str, pd.DataFrame]:
     patch_df = pd.DataFrame()
     if patch_cache.exists() and patch_cache.stat().st_mtime >= newest_csv_mtime:
         try:
-            patch_df = pd.read_parquet(patch_cache)
+            loaded_patch = pd.read_parquet(patch_cache)
+            if _REQUIRED_PATCH_COLS.issubset(loaded_patch.columns):
+                patch_df = loaded_patch
         except Exception:
             patch_df = pd.DataFrame()
 
@@ -548,7 +554,9 @@ def fetch_stock_ohlc(
     cached = pd.DataFrame()
     if cache_path.exists():
         try:
-            existing_cached = pd.read_parquet(cache_path)
+            loaded_cached = pd.read_parquet(cache_path)
+            if _REQUIRED_OHLC_COLS.issubset(loaded_cached.columns):
+                existing_cached = loaded_cached
         except Exception:
             existing_cached = pd.DataFrame()
     if not existing_cached.empty and not force_refresh:
@@ -621,9 +629,9 @@ def prefetch_stocks_parallel(
         cached = pd.DataFrame()
         if cache_path.exists() and not force_refresh:
             try:
-                cached = pd.read_parquet(cache_path)
-                if _cache_truncated_for_years(cached, years):
-                    cached = pd.DataFrame()
+                loaded_cached = pd.read_parquet(cache_path)
+                if _REQUIRED_OHLC_COLS.issubset(loaded_cached.columns) and not _cache_truncated_for_years(loaded_cached, years):
+                    cached = loaded_cached
             except Exception:
                 cached = pd.DataFrame()
         if not cached.empty and not force_refresh and _is_fresh(cache_path, max_age_hours=stale_hours):
@@ -842,7 +850,9 @@ def fetch_index_ohlc(
     cached = pd.DataFrame()
     if cache_path.exists() and not force_refresh:
         try:
-            cached = pd.read_parquet(cache_path)
+            loaded_cached = pd.read_parquet(cache_path)
+            if _REQUIRED_OHLC_COLS.issubset(loaded_cached.columns):
+                cached = loaded_cached
             # Detect old sparse cache (<150 rows/year) and treat as stale
             span_years = max(1.0, (cached.index.max() - cached.index.min()).days / 365.25) if not cached.empty else 0.0
             is_sparse = not cached.empty and span_years >= 2.0 and (len(cached) / span_years) < 160
@@ -936,8 +946,10 @@ def build_weekly_bars(
         return pd.DataFrame(), False, 1.0
 
     df = daily_df.copy()
-    df.index = pd.to_datetime(df.index)
-    df = df.sort_index()
+    df.index = pd.to_datetime(df.index, errors="coerce")
+    df = df[df.index.notna()].sort_index()
+    if df.empty:
+        return pd.DataFrame(), False, 1.0
 
     agg: dict[str, str] = {
         "Open": "first",
@@ -966,9 +978,10 @@ def build_weekly_bars(
     last_week_fri = weekly.index[-1].date()
     holidays = fetch_nse_trading_holidays(force_refresh=False)
     eff_close_d, _ = effective_week_close_date(last_week_fri, holidays)
+    latest_done_d = latest_completed_nse_session(now_ist=now, holidays=holidays)
     wall_past_close = (today_d > eff_close_d) or (today_d == eff_close_d and market_closed_today)
     has_final_day_data = last_daily_d >= eff_close_d
-    is_stale_final_week = bool(wall_past_close and not has_final_day_data)
+    is_stale_final_week = bool((wall_past_close and not has_final_day_data) or (last_daily_d < latest_done_d))
     is_live_week = (not wall_past_close) or is_stale_final_week
 
     weekly["IsClosed"] = True
@@ -983,6 +996,7 @@ def build_weekly_bars(
 
     weekly.attrs["last_daily_date"] = last_daily_d.isoformat()
     weekly.attrs["effective_week_close_date"] = eff_close_d.isoformat()
+    weekly.attrs["latest_completed_session"] = latest_done_d.isoformat()
     weekly.attrs["is_stale_final_week"] = is_stale_final_week
     return weekly, is_live_week, pace_ratio
 
@@ -1101,6 +1115,22 @@ def fetch_nse_trading_holidays(force_refresh: bool = False, max_age_hours: float
 
     _HOLIDAY_CACHE = (now_ts, dict(out), used_fallback)
     return out
+
+
+def latest_completed_nse_session(
+    now_ist: datetime | None = None,
+    holidays: dict[date, str] | None = None,
+) -> date:
+    """Return the most recent NSE trading session whose close (15:30 IST) has passed."""
+    now = now_ist or datetime.now(IST)
+    hols = holidays if holidays is not None else fetch_nse_trading_holidays(force_refresh=False)
+    cur = now.date()
+    market_closed_today = (now.hour, now.minute) >= (15, 30)
+    if cur.weekday() >= 5 or cur in hols or not market_closed_today:
+        cur = cur - timedelta(days=1)
+    while cur.weekday() >= 5 or cur in hols:
+        cur = cur - timedelta(days=1)
+    return cur
 
 
 def effective_week_close_date(

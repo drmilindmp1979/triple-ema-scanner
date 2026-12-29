@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import base64
 import hashlib
 import json
@@ -11,7 +12,7 @@ from typing import Any
 
 import requests
 
-from config import ETF_PORTFOLIO_FILE, PORTFOLIO_CONFIG_FILE, SETTINGS_FILE, TRADES_FILE
+from config import DATA_DIR, ETF_PORTFOLIO_FILE, PORTFOLIO_CONFIG_FILE, SETTINGS_FILE, TRADES_FILE
 
 _SHA_CACHE: dict[str, str] = {}
 _BASE_HASH_CACHE: dict[str, str] = {}
@@ -19,6 +20,8 @@ _SYNCED_REL_FILES: list[tuple[str, Path]] = [
     ("data/my_trades.json", TRADES_FILE),
     ("data/portfolio_config.json", PORTFOLIO_CONFIG_FILE),
     ("data/etf_portfolio.json", ETF_PORTFOLIO_FILE),
+    ("data/stock_portfolio_large_next50.json", DATA_DIR / "stock_portfolio_large_next50.json"),
+    ("data/stock_portfolio_midcap_150.json", DATA_DIR / "stock_portfolio_midcap_150.json"),
 ]
 
 
@@ -127,6 +130,30 @@ def pull_json_from_github(rel_path: str, local_path: Path) -> tuple[bool, str]:
     return True, f"Synced {rel_path} from {cfg['repo']}@{cfg['branch']}{merged_note}."
 
 
+def _parse_ts_utc(raw: Any) -> datetime | None:
+    """Parse an ISO datetime or YYYY-MM-DD date string into a timezone-aware UTC datetime."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(txt)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_empty_payload(rel_path: str, data: Any) -> bool:
+    if rel_path.endswith("my_trades.json"):
+        return isinstance(data, list) and len(data) == 0
+    if rel_path.endswith("portfolio_config.json"):
+        return isinstance(data, dict) and len(data) == 0
+    return False
+
+
 def _merge_json_on_conflict(rel_path: str, local_data: Any, remote_text: str | None) -> Any:
     """Merge local and remote payloads on GitHub 409/422 conflicts so two devices don't clobber each other."""
     if not remote_text:
@@ -153,20 +180,33 @@ def _merge_json_on_conflict(rel_path: str, local_data: Any, remote_text: str | N
                 by_id[tid] = dict(item)
             else:
                 rem = by_id[tid]
-                loc_ts = str(item.get("updated_at") or item.get("deleted_at") or item.get("exit_date") or item.get("buy_date") or "")
-                rem_ts = str(rem.get("updated_at") or rem.get("deleted_at") or rem.get("exit_date") or rem.get("buy_date") or "")
-                if loc_ts >= rem_ts:
+                loc_dt = _parse_ts_utc(item.get("updated_at") or item.get("deleted_at") or item.get("exit_date") or item.get("buy_date"))
+                rem_dt = _parse_ts_utc(rem.get("updated_at") or rem.get("deleted_at") or rem.get("exit_date") or rem.get("buy_date"))
+                loc_deleted = bool(item.get("deleted"))
+                rem_deleted = bool(rem.get("deleted"))
+                if rem_deleted and rem_dt is None and not loc_deleted:
+                    # Never resurrect a soft-deleted trade solely because it lacks a timestamp
+                    continue
+                if loc_dt is not None and rem_dt is not None:
+                    if loc_dt > rem_dt or (loc_dt == rem_dt and loc_deleted and not rem_deleted):
+                        by_id[tid] = dict(item)
+                elif loc_dt is not None and rem_dt is None:
                     by_id[tid] = dict(item)
+                # Remote wins when both lack timestamps or only remote has a timestamp
         merged = list(by_id.values())
         merged.sort(key=lambda t: (str(t.get("buy_date") or ""), str(t.get("symbol") or ""), str(t.get("id") or "")))
         return merged
 
     if rel_path.endswith("portfolio_config.json") and isinstance(local_data, dict) and isinstance(remote_data, dict):
         merged_cfg = dict(remote_data)
-        loc_top_ts = str(local_data.get("updated_at") or "")
-        rem_top_ts = str(remote_data.get("updated_at") or "")
+        loc_top_dt = _parse_ts_utc(local_data.get("updated_at"))
+        rem_top_dt = _parse_ts_utc(remote_data.get("updated_at"))
+        local_top_newer = (
+            (loc_top_dt is not None and rem_top_dt is not None and loc_top_dt > rem_top_dt)
+            or (loc_top_dt is not None and rem_top_dt is None)
+        )
         # Remote wins on tie/missing timestamps (prevents stale default 10L from clobbering GitHub pool)
-        if loc_top_ts > rem_top_ts:
+        if local_top_newer:
             for k, v in local_data.items():
                 if k != "profiles":
                     merged_cfg[k] = v
@@ -184,9 +224,9 @@ def _merge_json_on_conflict(rel_path: str, local_data: Any, remote_text: str | N
                 continue
             rv = merged_profiles[pk]
             if isinstance(lv, dict) and isinstance(rv, dict):
-                l_ts = str(lv.get("updated_at") or "")
-                r_ts = str(rv.get("updated_at") or "")
-                if l_ts > r_ts:
+                l_dt = _parse_ts_utc(lv.get("updated_at"))
+                r_dt = _parse_ts_utc(rv.get("updated_at"))
+                if (l_dt is not None and r_dt is not None and l_dt > r_dt) or (l_dt is not None and r_dt is None):
                     merged_profiles[pk] = dict(lv)
         if merged_profiles:
             merged_cfg["profiles"] = merged_profiles
@@ -204,13 +244,21 @@ def push_json_to_github(rel_path: str, data: Any, commit_msg: str | None = None)
     payload_data = data
     url = f"https://api.github.com/repos/{cfg['repo']}/contents/{rel_path}"
     sha = _SHA_CACHE.get(rel_path)
+    is_empty_local = _is_empty_payload(rel_path, payload_data)
 
     for attempt in range(2):
-        if sha is None or attempt == 1:
+        if sha is None or attempt == 1 or is_empty_local:
             prev_base_hash = _BASE_HASH_CACHE.get(rel_path)
             remote_text, latest_sha, _ = _fetch_remote_file(cfg, rel_path)
             sha = latest_sha
             if remote_text is not None:
+                if is_empty_local:
+                    try:
+                        rem_parsed = json.loads(remote_text)
+                    except Exception:
+                        rem_parsed = None
+                    if rem_parsed is not None and not _is_empty_payload(rel_path, rem_parsed):
+                        return False, f"Aborted {rel_path} push: refusing to overwrite populated remote file with empty local payload."
                 remote_hash = hashlib.sha256(remote_text.encode("utf-8")).hexdigest()
                 if attempt == 1 or (prev_base_hash is None or remote_hash != prev_base_hash):
                     payload_data = _merge_json_on_conflict(rel_path, payload_data, remote_text)

@@ -26,33 +26,119 @@ from config import (
 from data_manager import build_weekly_bars, fetch_index_ohlc, fetch_stock_ohlc, get_index_constituents
 
 
+class TradesFileCorruptedError(RuntimeError):
+    """Raised when my_trades.json exists but cannot be parsed cleanly (blocks destructive overwrites)."""
+
+
+class PortfolioConfigCorruptedError(RuntimeError):
+    """Raised when portfolio_config.json exists but cannot be parsed cleanly (blocks destructive overwrites)."""
+
+
+def _load_raw_portfolio_config(path: Path = PORTFOLIO_CONFIG_FILE) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except Exception as exc:
+        raise PortfolioConfigCorruptedError(f"{path.name} could not be read ({exc}).") from exc
+    if not raw_text.strip():
+        raise PortfolioConfigCorruptedError(f"{path.name} exists but is empty/truncated. Refusing to overwrite pool budget.")
+    try:
+        data = json.loads(raw_text)
+    except Exception as exc:
+        raise PortfolioConfigCorruptedError(f"{path.name} contains invalid JSON ({exc}). Fix or restore from GitHub before saving.") from exc
+    if not isinstance(data, dict):
+        raise PortfolioConfigCorruptedError(f"{path.name} must contain a JSON object, got {type(data).__name__}.")
+    return data
+
+
+def _safe_float(val: Any, default: float) -> float:
+    try:
+        out = float(val)
+        return out if pd.notna(out) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_trade_ts(raw: Any) -> pd.Timestamp | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        ts = pd.Timestamp(raw)
+        return None if pd.isna(ts) else ts
+    except Exception:
+        return None
+
+
+def validate_trade_record(trade: Any) -> tuple[bool, str]:
+    """Validate required fields on a single trade dict; returns (is_valid, reason)."""
+    if not isinstance(trade, dict):
+        return False, f"trade entry is {type(trade).__name__}, expected dict"
+    sym = str(trade.get("symbol") or "").strip()
+    if not sym:
+        return False, "missing 'symbol'"
+    raw_px = trade.get("buy_price")
+    try:
+        buy_px = float(raw_px)
+    except (TypeError, ValueError):
+        return False, "missing or invalid 'buy_price'"
+    if not pd.notna(buy_px) or buy_px <= 0:
+        return False, f"invalid 'buy_price' ({raw_px!r})"
+    buy_ts = _parse_trade_ts(trade.get("buy_date"))
+    if buy_ts is None:
+        return False, f"missing or invalid 'buy_date' ({trade.get('buy_date')!r})"
+    raw_sl = trade.get("initial_sl")
+    if raw_sl is not None:
+        try:
+            sl_val = float(raw_sl)
+            if not pd.notna(sl_val) or sl_val < 0:
+                return False, f"invalid 'initial_sl' ({raw_sl!r})"
+        except (TypeError, ValueError):
+            return False, f"invalid 'initial_sl' ({raw_sl!r})"
+    if trade.get("status") == "CLOSED" and trade.get("exit_date") not in (None, ""):
+        if _parse_trade_ts(trade.get("exit_date")) is None:
+            return False, f"invalid 'exit_date' ({trade.get('exit_date')!r})"
+    if trade.get("half_booked") and trade.get("half_booked_date") not in (None, ""):
+        if _parse_trade_ts(trade.get("half_booked_date")) is None:
+            return False, f"invalid 'half_booked_date' ({trade.get('half_booked_date')!r})"
+    return True, ""
+
+
 def load_portfolio_budget(
     path: Path = PORTFOLIO_CONFIG_FILE,
     playbook_key: str = "LARGE_NEXT50",
 ) -> dict[str, Any]:
     prof = STRATEGY_PROFILES.get(playbook_key, STRATEGY_PROFILES["LARGE_NEXT50"])
+    default_pool = float(DEFAULT_SNIPER_POOL_INR)
+    default_div = int(prof["pool_divisor"])
     defaults = {
-        "total_pool_inr": float(DEFAULT_SNIPER_POOL_INR),
-        "pool_divisor": int(prof["pool_divisor"]),
+        "total_pool_inr": default_pool,
+        "pool_divisor": default_div,
         "idle_vehicle": str(prof["idle_vehicle"]),
         "playbook_key": str(prof["key"]),
     }
     if not path.exists():
         return defaults
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            profiles = data.get("profiles")
-            if isinstance(profiles, dict) and playbook_key in profiles and isinstance(profiles[playbook_key], dict):
-                defaults.update(profiles[playbook_key])
-            elif playbook_key == "LARGE_NEXT50":
-                for k in ("total_pool_inr", "pool_divisor"):
-                    if k in data:
-                        defaults[k] = data[k]
+        data = _load_raw_portfolio_config(path)
+        profiles = data.get("profiles")
+        if isinstance(profiles, dict) and playbook_key in profiles and isinstance(profiles[playbook_key], dict):
+            defaults.update(profiles[playbook_key])
+        elif playbook_key == "LARGE_NEXT50":
+            for k in ("total_pool_inr", "pool_divisor"):
+                if k in data:
+                    defaults[k] = data[k]
     except Exception:
         pass
-    defaults["total_pool_inr"] = max(10000.0, float(defaults["total_pool_inr"]))
-    defaults["pool_divisor"] = max(1, int(defaults["pool_divisor"]))
+    defaults["total_pool_inr"] = max(10000.0, _safe_float(defaults.get("total_pool_inr"), default_pool))
+    defaults["pool_divisor"] = max(1, _safe_int(defaults.get("pool_divisor"), default_div))
     return defaults
 
 
@@ -64,15 +150,8 @@ def save_portfolio_budget(
 ) -> None:
     prof = STRATEGY_PROFILES.get(playbook_key, STRATEGY_PROFILES["LARGE_NEXT50"])
     div = int(pool_divisor if pool_divisor is not None else prof["pool_divisor"])
+    existing = _load_raw_portfolio_config(path) if path.exists() else {}
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing: dict[str, Any] = {}
-    if path.exists():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except Exception:
-            existing = {}
     now_iso = _utc_now_iso()
     profiles = existing.get("profiles") if isinstance(existing.get("profiles"), dict) else {}
     profiles[playbook_key] = {
@@ -86,7 +165,9 @@ def save_portfolio_budget(
     if playbook_key == "LARGE_NEXT50":
         existing["total_pool_inr"] = round(float(total_pool_inr), 0)
         existing["pool_divisor"] = div
-    path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    tmp_path.replace(path)
     if path.resolve() == PORTFOLIO_CONFIG_FILE.resolve() and is_github_sync_enabled():
         push_json_to_github("data/portfolio_config.json", existing, commit_msg=f"Update {playbook_key} pool budget")
 
@@ -114,10 +195,6 @@ def _canonical_sector(industry: str) -> str:
     return INDUSTRY_TO_SECTOR_INDEX.get(ind, ind)
 
 
-class TradesFileCorruptedError(RuntimeError):
-    """Raised when my_trades.json exists but cannot be parsed cleanly (blocks destructive overwrites)."""
-
-
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -125,7 +202,10 @@ def _utc_now_iso() -> str:
 def _load_raw_trades(path: Path = TRADES_FILE) -> list[dict[str, Any]]:
     if not path.exists():
         return []
-    raw_text = path.read_text(encoding="utf-8")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except Exception as exc:
+        raise TradesFileCorruptedError(f"{path.name} could not be read ({exc}). Fix or restore from GitHub before saving.") from exc
     if not raw_text.strip():
         raise TradesFileCorruptedError(f"{path.name} exists but is empty/truncated. Refusing to overwrite trade history.")
     try:
@@ -288,9 +368,39 @@ def load_trade_weekly_df(symbol: str, asset_type: str = "STOCK") -> pd.DataFrame
 
 def evaluate_habit_d_trade(trade: dict[str, Any], weekly_df: pd.DataFrame) -> dict[str, Any]:
     """Evaluate a tracked trade under its locked playbook (N50/Next50: +12%/-15% | Midcap 150: +13%/-20%)."""
+    is_valid, invalid_reason = validate_trade_record(trade)
+    if not is_valid:
+        base = dict(trade) if isinstance(trade, dict) else {}
+        sym = str(base.get("symbol") or "UNKNOWN")
+        return {
+            **base,
+            "id": str(base.get("id") or ""),
+            "symbol": sym,
+            "buy_price": 0.0,
+            "initial_sl": 0.0,
+            "current_px": 0.0,
+            "step1_target_px": 0.0,
+            "peak_high": 0.0,
+            "trail_sl": None,
+            "active_sl": 0.0,
+            "unrealized_pct": 0.0,
+            "post_tax_pct": 0.0,
+            "est_net_inr": 0.0,
+            "weeks_held": 0,
+            "days_held": 0,
+            "tax_tier": "N/A",
+            "ltcg_progress": "N/A",
+            "invalid_trade": True,
+            "invalid_reason": invalid_reason,
+            "action_status": "INVALID TRADE — SKIPPED",
+            "status_tone": "red",
+            "next_instruction": f"Skipped {sym}: {invalid_reason}. Repair or delete this entry in data/my_trades.json.",
+        }
+
     entry = float(trade["buy_price"])
-    init_sl = float(trade["initial_sl"])
-    buy_ts = pd.Timestamp(trade["buy_date"])
+    init_sl = _safe_float(trade.get("initial_sl"), 0.0)
+    buy_ts = _parse_trade_ts(trade["buy_date"])
+    assert buy_ts is not None
     pb_key = str(trade.get("playbook_key") or "LARGE_NEXT50")
     prof = STRATEGY_PROFILES.get(pb_key, STRATEGY_PROFILES["LARGE_NEXT50"])
     step1_pct = float(trade.get("step1_pct") or prof["step1_pct"])
@@ -391,8 +501,9 @@ def evaluate_habit_d_trade(trade: dict[str, Any], weekly_df: pd.DataFrame) -> di
     weeks_held = days_held // 7
 
     is_stale_week = bool(weekly_df.attrs.get("is_stale_final_week", False))
-    stale_last_d = weekly_df.attrs.get("last_daily_date")
-    stale_exp_d = weekly_df.attrs.get("effective_week_close_date")
+    stale_last_d = weekly_df.attrs.get("last_daily_date") or latest_ts.strftime("%Y-%m-%d")
+    stale_exp_d = weekly_df.attrs.get("latest_completed_session") or weekly_df.attrs.get("effective_week_close_date")
+    data_before_entry = latest_ts < buy_ts.normalize()
 
     entry_week_fri = buy_ts + pd.offsets.Week(weekday=4)
     if buy_ts.weekday() == 4:
@@ -469,13 +580,19 @@ def evaluate_habit_d_trade(trade: dict[str, Any], weekly_df: pd.DataFrame) -> di
                 f"Risk-free 2nd half! Peak: {peak_high:,.2f} | Weekly-close Trail SL (-{trail_pct:.0f}% from peak, floor {entry:,.2f}): {trail_sl:,.2f} | Tax: {tax_tier}."
             )
 
-    if is_stale_week:
+    if is_stale_week or data_before_entry:
         action_status = "STALE DATA — CHECK CHART"
         status_tone = "orange"
-        next_instr = (
-            f"Latest price ({stale_last_d}) is behind expected week close ({stale_exp_d}). "
-            f"Refresh data or verify weekly close < {active_sl:,.2f} on your chart."
-        )
+        if data_before_entry:
+            next_instr = (
+                f"Latest market bar ({stale_last_d}) is older than buy date ({buy_ts.strftime('%Y-%m-%d')}). "
+                f"Refresh data or verify weekly close < {active_sl:,.2f} on your chart."
+            )
+        else:
+            next_instr = (
+                f"Latest price ({stale_last_d}) is behind latest completed NSE session ({stale_exp_d}). "
+                f"Refresh data or verify weekly close < {active_sl:,.2f} on your chart."
+            )
 
     cat_gtt_status = "CANCEL_OR_HALVE" if trade.get("half_booked") else "ACTIVE_100"
     if not trade.get("half_booked"):
@@ -527,16 +644,18 @@ def _compute_realized_pnl_inr(trades: list[dict[str, Any]]) -> float:
     """Compute net realized P&L (pre-tax) from closed trades and half-booked Step-1 exits."""
     pnl = 0.0
     for t in trades:
-        entry = float(t.get("buy_price") or 0.0)
-        cap = float(t.get("capital_inr") or 0.0)
+        if not isinstance(t, dict):
+            continue
+        entry = _safe_float(t.get("buy_price"), 0.0)
+        cap = _safe_float(t.get("capital_inr"), 0.0)
         if entry <= 0 or cap <= 0:
             continue
         if t.get("half_booked"):
-            s1 = float(t.get("step1_pct") or HABIT_D_STEP1_PCT)
-            b1_px = float(t.get("half_booked_price") or round(entry * (1.0 + s1 / 100.0), 2))
+            s1 = _safe_float(t.get("step1_pct"), HABIT_D_STEP1_PCT)
+            b1_px = _safe_float(t.get("half_booked_price"), round(entry * (1.0 + s1 / 100.0), 2))
             pnl += 0.5 * cap * ((b1_px / entry) - 1.0)
         if t.get("status") == "CLOSED":
-            ex_px = float(t.get("exit_price") or entry)
+            ex_px = _safe_float(t.get("exit_price"), entry)
             frac = 0.5 if t.get("half_booked") else 1.0
             pnl += frac * cap * ((ex_px / entry) - 1.0)
     return round(pnl, 0)
@@ -562,7 +681,8 @@ def allocate_sniper_slots(
     idle_veh = str(prof["idle_vehicle"])
 
     ind_map = symbol_industry_map if symbol_industry_map is not None else _build_symbol_industry_map()
-    sleeve_trades = [t for t in open_trades if str(t.get("playbook_key") or "LARGE_NEXT50") == active_pb]
+    valid_trades = [t for t in open_trades if isinstance(t, dict) and validate_trade_record(t)[0]]
+    sleeve_trades = [t for t in valid_trades if str(t.get("playbook_key") or "LARGE_NEXT50") == active_pb]
     open_only = [t for t in sleeve_trades if t.get("status") != "CLOSED"]
     realized_pnl = _compute_realized_pnl_inr(sleeve_trades) if compound_realized_pnl else 0.0
     effective_pool_inr = max(10000.0, float(total_pool_inr) + realized_pnl)

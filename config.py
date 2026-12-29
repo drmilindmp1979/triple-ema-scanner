@@ -78,6 +78,12 @@ def get_strategy_profile(universe_name: str | None = None) -> dict[str, object]:
         return dict(STRATEGY_PROFILES["MIDCAP_150"])
     return dict(STRATEGY_PROFILES["LARGE_NEXT50"])
 
+
+def get_strategy_profile_by_key(playbook_key: str | None = None) -> dict[str, object]:
+    """Return the locked playbook parameters by canonical key (LARGE_NEXT50 or MIDCAP_150)."""
+    pk = (playbook_key or "LARGE_NEXT50").upper().strip()
+    return dict(STRATEGY_PROFILES.get(pk, STRATEGY_PROFILES["LARGE_NEXT50"]))
+
 # Liquidity floor applied ONLY in All-NSE / New IPO broader scan (not official indices)
 DEFAULT_MIN_WEEKLY_TURNOVER_CR: float = 25.0
 DEFAULT_MIN_PRICE_INR: float = 50.0

@@ -391,19 +391,35 @@ def render_etf_rotation_tab() -> None:
             f"**Closed Win Rate:** {metrics['closed_win_pct']:.1f}% ({metrics['closed_count']} closed)"
         )
 
-    sub_scan, sub_chart, sub_open, sub_pf = st.tabs(
-        [
-            ":material/bolt: Live Signals & Buy Guidance (32)",
-            ":material/candlestick_chart: EMA · Volume · RSI Chart",
-            f":material/trending_up: My Open ETF Trades ({len(eval_open)})",
-            ":material/account_balance: Portfolio, XIRR, Tax & Brokerage",
-        ]
-    )
+    _etf_open_lbl = f"My Open ETF Trades ({len(eval_open)})"
+    _etf_nav_opts = [
+        "Live Signals & Buy Guidance (32)",
+        "EMA · Volume · RSI Chart",
+        "My Open ETF Trades",
+        "Portfolio, XIRR, Tax & Brokerage",
+    ]
+    _pending_sub = st.session_state.pop("_etf_pending_subtab", None)
+    if _pending_sub in _etf_nav_opts:
+        st.session_state["etf_rot_subtab"] = _pending_sub
+    _pending_idx = st.session_state.pop("_etf_pending_chart_idx", None)
+    if _pending_idx:
+        st.session_state["etf_chart_selected_idx"] = _pending_idx
+        st.session_state["etf_chart_idx_sel"] = _pending_idx
+    if st.session_state.get("etf_rot_subtab") not in _etf_nav_opts:
+        st.session_state["etf_rot_subtab"] = _etf_nav_opts[0]
+    _etf_subtab = st.segmented_control(
+        "ETF Rotation View",
+        options=_etf_nav_opts,
+        format_func=lambda x: _etf_open_lbl if x == "My Open ETF Trades" else x,
+        key="etf_rot_subtab",
+        label_visibility="collapsed",
+        width="stretch",
+    ) or _etf_nav_opts[0]
 
     # -----------------------------------------------------------------------
     # SUB-TAB 1: LIVE SIGNALS & BUY GUIDANCE
     # -----------------------------------------------------------------------
-    with sub_scan:
+    if _etf_subtab == "Live Signals & Buy Guidance (32)":
         if not scan_res:
             st.info("Click **Scan All 32 ETF Indices** above to run the strict Friday-close check and see exact buy/skip rupee guidance.")
         else:
@@ -432,8 +448,9 @@ def render_etf_rotation_tab() -> None:
                             )
                         with c_r:
                             if st.button("Chart", key=f"eb_ch_{r['index_name']}", icon=":material/candlestick_chart:", width="stretch"):
-                                st.session_state["etf_chart_selected_idx"] = r["index_name"]
-                                st.toast(f"Loaded {r['index_name']} in **EMA · Volume · RSI Chart** tab!")
+                                st.session_state["_etf_pending_chart_idx"] = r["index_name"]
+                                st.session_state["_etf_pending_subtab"] = "EMA · Volume · RSI Chart"
+                                st.rerun()
                             with st.popover("Log This Buy", icon=":material/add_shopping_cart:", width="stretch"):
                                 def_tk = str(r["suggested_etf"])
                                 live_def_px = etf_px_cache.get(def_tk) or fetch_latest_etf_price(def_tk) or 100.0
@@ -521,7 +538,7 @@ def render_etf_rotation_tab() -> None:
     # -----------------------------------------------------------------------
     # SUB-TAB 2: INTERACTIVE WEEKLY CHART (50W/100W/200W EMA + VOLUME + RSI)
     # -----------------------------------------------------------------------
-    with sub_chart:
+    elif _etf_subtab == "EMA · Volume · RSI Chart":
         idx_names_all = [d for d, _, _, _, _ in ETF_ROTATION_WATCHLIST]
         default_sel = st.session_state.get("etf_chart_selected_idx", "NIFTY AUTO")
         if default_sel not in idx_names_all:
@@ -598,7 +615,7 @@ def render_etf_rotation_tab() -> None:
     # -----------------------------------------------------------------------
     # SUB-TAB 3: OPEN POSITIONS (ZERO-MEMORY STEP-BY-STEP GUIDE)
     # -----------------------------------------------------------------------
-    with sub_open:
+    elif _etf_subtab == "My Open ETF Trades":
         with st.expander("+ Log an Existing Open ETF Trade Manually"):
             idx_names = [d for d, _, _, _, _ in ETF_ROTATION_WATCHLIST]
             with st.form("etf_manual_buy_form"):
@@ -648,8 +665,9 @@ def render_etf_rotation_tab() -> None:
                     with cb:
                         with st.container(horizontal=True):
                             if st.button("Chart", key=f"ep_ch_{p['id']}", icon=":material/candlestick_chart:"):
-                                st.session_state["etf_chart_selected_idx"] = p["index_name"]
-                                st.toast(f"Loaded {p['index_name']} ({p['etf_ticker']}) in **EMA · Volume · RSI Chart** tab!")
+                                st.session_state["_etf_pending_chart_idx"] = p["index_name"]
+                                st.session_state["_etf_pending_subtab"] = "EMA · Volume · RSI Chart"
+                                st.rerun()
                             if st.button("Delete", key=f"ep_del_{p['id']}", icon=":material/delete:"):
                                 delete_etf_position(p["id"])
                                 st.rerun()
@@ -714,7 +732,7 @@ def render_etf_rotation_tab() -> None:
     # -----------------------------------------------------------------------
     # SUB-TAB 3: PORTFOLIO LEDGER, XIRR, TAX & BROKERAGE
     # -----------------------------------------------------------------------
-    with sub_pf:
+    elif _etf_subtab == "Portfolio, XIRR, Tax & Brokerage":
         c_a, c_b, c_c = st.columns(3)
         with c_a:
             with st.container(border=True):
