@@ -13,6 +13,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+from alerts import load_alert_settings
 from cloud_sync import is_github_sync_enabled, push_all_to_github, sync_all_from_github
 from config import ETF_DISPLAY_TO_PROXY, ETF_ROTATION_WATCHLIST, ETF_SECTOR_GROUP_MAP
 from episode_engine import find_touch_episodes
@@ -39,6 +40,7 @@ from etf_rotation import (
     record_etf_deposit_or_withdrawal,
     record_etf_tax_payment,
     scan_etf_rotation_watchlist,
+    send_etf_rotation_telegram_alerts,
     update_etf_settings,
 )
 
@@ -272,10 +274,11 @@ def render_etf_rotation_tab() -> None:
         evaluated_open_positions=eval_open,
     )
 
-    # Action bar: Scan + Refresh NIFTYBEES + GitHub Sync
+    # Action bar: Scan + Refresh NIFTYBEES + Telegram + GitHub Sync
     with st.container(horizontal=True, vertical_alignment="center"):
         run_scan = st.button("Scan All 32 ETF Indices", type="primary", icon=":material/radar:", key="etf_rot_scan_btn")
         refresh_px = st.button("Refresh ETF Prices", icon=":material/refresh:", key="etf_rot_px_btn")
+        send_tg = st.button("Send ETF Alerts to Telegram", icon=":material/send:", key="etf_rot_tg_btn")
         force_ref = st.checkbox("Force NSE Refresh", value=False, key="etf_rot_force_ref")
         if is_github_sync_enabled():
             if st.button("Pull GH", key="etf_gh_pull", icon=":material/cloud_download:"):
@@ -285,8 +288,27 @@ def render_etf_rotation_tab() -> None:
             if st.button("Push GH", key="etf_gh_push", icon=":material/cloud_upload:"):
                 ok, msg = push_all_to_github()
                 st.toast(("✅ " if ok else "⚠️ ") + msg)
+                st.rerun()
         if scan_res:
             st.caption(f"Last scan: {scan_res.get('scanned_at')} · {scan_res.get('ready_count', 0)} active / {scan_res.get('maturing_count', 0)} maturing")
+
+    if send_tg:
+        if not scan_res:
+            st.warning("Click **Scan All 32 ETF Indices** first so latest Index closes & 50W EMAs are loaded before sending to Telegram.")
+        else:
+            tg_settings = load_alert_settings()
+            with st.spinner("Sending ETF Rotation alerts to Telegram..."):
+                ok_tg, msg_tg = send_etf_rotation_telegram_alerts(
+                    scan_res,
+                    eval_open,
+                    metrics,
+                    tg_settings,
+                    max_inav_spread_pct=float(settings.get("max_inav_spread_pct", 0.25)),
+                )
+            if ok_tg:
+                st.success(msg_tg)
+            else:
+                st.error(msg_tg)
 
     if refresh_px:
         with st.spinner("Fetching latest NSE ETF closes..."):

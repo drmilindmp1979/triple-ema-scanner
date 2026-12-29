@@ -22,12 +22,14 @@ from etf_rotation import (  # noqa: E402
     close_etf_position,
     compute_etf_portfolio_metrics,
     evaluate_etf_position,
+    format_etf_rotation_telegram_messages,
     fy_label,
     load_etf_portfolio,
     mark_etf_armed_50w,
     record_etf_buy,
     record_etf_deposit_or_withdrawal,
     record_etf_tax_payment,
+    send_etf_rotation_telegram_alerts,
 )
 
 
@@ -194,3 +196,110 @@ def test_full_portfolio_mtm_pool4_fifo_and_sector_cap(tmp_path: Path) -> None:
     m3 = compute_etf_portfolio_metrics(pf3, niftybees_live_px=250.0, evaluated_open_positions=[], as_of_date=date(2025, 12, 20))
     assert m3["tax_debt_inr"] == 0.0
     assert m3["xirr_post_pct"] > 0.0
+
+
+def test_etf_rotation_telegram_formatting_all_states() -> None:
+    metrics = {
+        "divisor": 4,
+        "niftybees_mtm_inr": 600000.0,
+        "open_etf_mtm_inr": 400000.0,
+        "total_pool_inr": 1000000.0,
+        "next_lot_inr": 250000.0,
+        "full_slots_free": 2,
+        "partial_slot_ok": False,
+        "held_groups": {"AUTO_EV": "AUTOBEES", "CYCLICAL": "METALIETF"},
+        "held_symbols": {"NIFTY AUTO", "NIFTY METAL"},
+        "xirr_post_pct": 14.52,
+        "xirr_pre_pct": 15.80,
+        "tax_debt_inr": 18500.0,
+        "tax_due_total_inr": 25000.0,
+        "tax_paid_total_inr": 6500.0,
+    }
+    scan_res = {
+        "scanned_at": "2026-12-25 15:15 IST",
+        "ready_count": 28,
+        "maturing_count": 4,
+        "buy_count": 2,
+        "rows": [
+            {
+                "index_name": "NIFTY IT",
+                "sector_group": "IT_DIGITAL",
+                "suggested_etf": "ITBEES",
+                "signal_state": "BUY NOW",
+                "ema_hit": 100,
+                "dist_pct": 1.2,
+                "close": 32000.0,
+                "ema_50": 33500.0,
+                "rsi_14": 41.2,
+                "rs_label": "ROTATION DIP",
+                "checks": "Stack ✅ | Touch ✅ | Slope ✅ | RSI ✅ | RS ✅ | 1st ✅",
+            },
+            {
+                "index_name": "NIFTY EV",
+                "sector_group": "AUTO_EV",
+                "suggested_etf": "EVINDIA",
+                "signal_state": "BUY NOW",
+                "ema_hit": 200,
+                "dist_pct": -0.5,
+                "close": 3100.0,
+                "ema_50": 3200.0,
+                "rsi_14": 44.0,
+                "rs_label": "IN_LINE",
+                "checks": "Stack ✅ | Touch ✅ | Slope ✅ | RSI ✅ | RS ✅ | 1st ✅",
+            },
+        ],
+    }
+
+    pos_base = {"id": "a", "buy_date": "2025-01-03", "buy_price": 200.0, "qty": 1000.0, "total_cost": 200000.0}
+    ev_arm = evaluate_etf_position(
+        {**pos_base, "index_name": "NIFTY AUTO", "etf_ticker": "AUTOBEES", "index_entry_px": 100.0, "armed_50w": False},
+        _synth_weekly([100.0, 110.0, 114.0], highs=[101.0, 112.0, 116.0], ema50s=[102.0, 103.0, 104.0]),
+    )
+    ev_sl = evaluate_etf_position(
+        {**pos_base, "index_name": "NIFTY METAL", "etf_ticker": "METALIETF", "index_entry_px": 100.0, "armed_50w": False},
+        _synth_weekly([100.0, 82.0, 74.0], ema50s=[102.0, 100.0, 98.0]),
+    )
+    ev_50w = evaluate_etf_position(
+        {**pos_base, "index_name": "NIFTY PHARMA", "etf_ticker": "PHARMABEES", "index_entry_px": 100.0, "armed_50w": True, "armed_index_high": 130.0},
+        _synth_weekly([100.0, 125.0, 114.0], ema50s=[102.0, 110.0, 116.0]),
+    )
+    # Mid-week dip below 50W EMA (live week not closed) -> WATCH FRIDAY CLOSE
+    w_watch = _synth_weekly([100.0, 125.0, 114.0], ema50s=[102.0, 110.0, 116.0])
+    w_watch.loc[w_watch.index[-1], "IsClosed"] = False
+    ev_watch = evaluate_etf_position(
+        {**pos_base, "index_name": "NIFTY BANK", "etf_ticker": "BANKBEES", "index_entry_px": 100.0, "armed_50w": True, "armed_index_high": 130.0},
+        w_watch,
+    )
+
+    msgs = format_etf_rotation_telegram_messages(scan_res, [ev_arm, ev_sl, ev_50w, ev_watch], metrics)
+    full = "\n".join(msgs)
+    assert all(len(m) <= 3850 for m in msgs)
+    assert "Index values (NOT ETF prices)" in full
+    assert "FY Tax Reserve Alert" in full and "18,500" in full
+    assert "BUY #1: ₹250,000 in ITBEES" in full
+    assert "SKIP — Group Full (AUTO_EV: AUTOBEES)" in full
+    assert "+15% Arm ≥ 36,800.00" in full
+    assert "-25% Fri-Close SL &lt; 24,000.00" in full
+    assert "ARM 50W EMA NOW (+15% HIT!)" in full
+    assert "SELL 0%!" in full
+    assert "EXIT 100% MONDAY (-25% SL HIT)" in full
+    assert "EXIT 100% MONDAY (&lt; 50W EMA)" in full
+    assert "WATCH FRIDAY CLOSE (Testing 50W EMA)" in full
+    # Markdown delimiters converted to Telegram HTML tags (no raw **)
+    assert "**" not in full
+    assert "<b>SELL 0%!</b>" in full
+
+    # Zero BUY NOW + Near Zone preview + missing credentials check
+    scan_zero = {
+        "scanned_at": "2026-12-25 15:15 IST",
+        "ready_count": 28,
+        "maturing_count": 4,
+        "buy_count": 0,
+        "rows": [{"index_name": "NIFTY ENERGY", "sector_group": "ENERGY_CPSE", "suggested_etf": "ENERGY", "signal_state": "NEAR ZONE", "ema_hit": 100, "dist_pct": 3.4}],
+    }
+    zero_msgs = format_etf_rotation_telegram_messages(scan_zero, [], metrics)
+    assert "BUY NOW SIGNALS (0)" in zero_msgs[0]
+    assert "NIFTY ENERGY (+3.4% vs 100W)" in zero_msgs[0]
+
+    ok, err = send_etf_rotation_telegram_alerts(scan_zero, [], metrics, {})
+    assert not ok and "Missing Telegram" in err

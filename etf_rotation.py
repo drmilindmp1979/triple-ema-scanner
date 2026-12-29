@@ -6,7 +6,9 @@ tax ledger (tax_debt aware), and NPV-verified XIRR.
 
 from __future__ import annotations
 
+import html
 import json
+import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -1288,3 +1290,202 @@ def scan_etf_rotation_watchlist(
         "maturing_count": sum(1 for r in rows if r["signal_state"] == "MATURING (<200W)"),
         "buy_count": sum(1 for r in rows if r["signal_state"] == "BUY NOW"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Telegram Alert Formatting & Dispatch (Index-Value Signals + Open ETF Trades)
+# ---------------------------------------------------------------------------
+def _md_inline_to_tg_html(text: str) -> str:
+    """Escape text for Telegram HTML and convert simple **bold** / `code` spans."""
+    safe = html.escape(str(text))
+    safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
+    safe = re.sub(r"`([^`]+)`", r"<code>\1</code>", safe)
+    return safe
+
+
+def _append_tg_chunk(chunks: list[str], current: str, block: str, max_len: int = 3800) -> str:
+    if len(current) + len(block) > max_len and current.strip():
+        chunks.append(current)
+        return block
+    return current + block
+
+
+def format_etf_rotation_telegram_messages(
+    scan_res: dict[str, Any],
+    eval_open: list[dict[str, Any]],
+    metrics: dict[str, Any],
+    *,
+    max_inav_spread_pct: float = 0.25,
+) -> list[str]:
+    """Format complete ETF Rotation Telegram alerts (BUY NOW, Near Zone, Open Trade Phase 1/2, Sizing & Tax)."""
+    divisor = int(metrics.get("divisor") or POOL_DIVISOR)
+    nb_mtm = float(metrics.get("niftybees_mtm_inr") or 0.0)
+    open_mtm = float(metrics.get("open_etf_mtm_inr") or 0.0)
+    total_pool = float(metrics.get("total_pool_inr") or 0.0)
+    next_lot = float(metrics.get("next_lot_inr") or 0.0)
+    tax_debt = float(metrics.get("tax_debt_inr") or 0.0)
+    tax_due = float(metrics.get("tax_due_total_inr") or 0.0)
+    tax_paid = float(metrics.get("tax_paid_total_inr") or 0.0)
+    full_free = int(metrics.get("full_slots_free") or 0)
+    partial_ok = bool(metrics.get("partial_slot_ok"))
+    held_groups = metrics.get("held_groups") or {}
+
+    slot_txt = f"{full_free} full slot(s)" + (" + 1 partial (≥40%)" if partial_ok else "")
+    groups_txt = ", ".join(f"{g} ({t})" for g, t in sorted(held_groups.items())) or "None"
+    scanned_at = str(scan_res.get("scanned_at") or "N/A")
+    ready_cnt = int(scan_res.get("ready_count") or 0)
+    mat_cnt = int(scan_res.get("maturing_count") or 0)
+
+    tax_line = ""
+    if tax_debt > 0:
+        tax_line = (
+            f"\n⚠️ <b>FY Tax Reserve Alert:</b> Unpaid ₹{tax_debt:,.0f} "
+            f"(Due ₹{tax_due:,.0f} − Paid ₹{tax_paid:,.0f}) — held back from new slot sizing!"
+        )
+
+    header = (
+        f"📊 <b>ETF ROTATION · ALL-32 · POOL ÷ {divisor} · RIDE 50W EMA</b>\n"
+        f"<i>Alerts strictly on NSE Index values (NOT ETF prices)</i>\n"
+        f"Scanned: {html.escape(scanned_at)} · Active: {ready_cnt}/32 · Maturing: {mat_cnt}\n\n"
+        f"💰 <b>PORTFOLIO &amp; LOT SIZING</b>\n"
+        f"• <b>Total Pool (MTM):</b> ₹{total_pool:,.0f} (NB ₹{nb_mtm:,.0f} + Open ₹{open_mtm:,.0f})\n"
+        f"• <b>Next New Lot:</b> <code>₹{next_lot:,.0f}</code>  ({slot_txt})\n"
+        f"• <b>Held Groups:</b> {html.escape(groups_txt)}\n"
+        f"• <b>XIRR:</b> Post-tax {float(metrics.get('xirr_post_pct') or 0.0):.2f}% | "
+        f"Pre-tax {float(metrics.get('xirr_pre_pct') or 0.0):.2f}%"
+        f"{tax_line}\n\n"
+    )
+
+    chunks: list[str] = []
+    current = header
+
+    # Allocate slots on scan rows so BUY/SKIP rupee instructions match the UI exactly
+    rows = allocate_etf_slots(list(scan_res.get("rows") or []), metrics)
+    buy_rows = [r for r in rows if r.get("signal_state") == "BUY NOW"]
+
+    if buy_rows:
+        buy_hdr = f"🟢 <b>BUY NOW SIGNALS ({len(buy_rows)})</b>\n"
+        current = _append_tg_chunk(chunks, current, buy_hdr)
+        for idx, r in enumerate(buy_rows, start=1):
+            rec_amt = float(r.get("recommended_inr") or 0.0)
+            act_icon = "✅" if rec_amt > 0 else "⏸"
+            close_px = r.get("close")
+            ema50 = r.get("ema_50")
+            dist_pct = r.get("dist_pct")
+            rsi = r.get("rsi_14")
+            close_s = f"{float(close_px):,.2f}" if close_px is not None else "N/A"
+            ema50_s = f"{float(ema50):,.2f}" if ema50 is not None else "N/A"
+            dist_s = f"{float(dist_pct):+.2f}%" if dist_pct is not None else "N/A"
+            rsi_s = f"{float(rsi):.1f}" if rsi is not None else "N/A"
+            levels_line = ""
+            if close_px is not None and float(close_px) > 0:
+                cp = float(close_px)
+                arm_lvl = cp * (1.0 + ARM_50W_PCT / 100.0)
+                sl_lvl = cp * (1.0 - CAT_SL_PCT / 100.0)
+                levels_line = (
+                    f"• <b>Index Levels:</b> +{ARM_50W_PCT:.0f}% Arm ≥ {arm_lvl:,.2f} · "
+                    f"-{CAT_SL_PCT:.0f}% Fri-Close SL &lt; {sl_lvl:,.2f}\n"
+                )
+            exec_note = (
+                f"• <i>Order: Monday morning iNAV limit (≤ {max_inav_spread_pct:.2f}% spread). Log fill in app.</i>\n"
+                if rec_amt > 0
+                else ""
+            )
+            block = (
+                f"<b>{idx}. {html.escape(str(r.get('index_name', '')))} → "
+                f"{html.escape(str(r.get('suggested_etf', '')))}</b> "
+                f"({html.escape(str(r.get('ema_hit', '')))}W · {html.escape(str(r.get('sector_group', '')))})\n"
+                f"• {act_icon} <b>{html.escape(str(r.get('slot_action', '—')))}</b>\n"
+                f"• <b>Index:</b> {close_s} ({dist_s} vs {html.escape(str(r.get('ema_hit', '')))}W) · "
+                f"50W {ema50_s} · RSI {rsi_s} · RS {html.escape(str(r.get('rs_label', 'N/A')))}\n"
+                f"{levels_line}"
+                f"• <i>{html.escape(str(r.get('checks', '')))}</i>\n"
+                f"{exec_note}\n"
+            )
+            current = _append_tg_chunk(chunks, current, block)
+    else:
+        near_rows = [r for r in rows if r.get("signal_state") == "NEAR ZONE"]
+        near_line = ""
+        if near_rows:
+            preview = ", ".join(
+                f"{html.escape(str(r.get('index_name', '')))} ({float(r['dist_pct']):+.1f}% vs {r.get('ema_hit')}W)"
+                for r in near_rows[:5]
+                if r.get("dist_pct") is not None
+            )
+            if preview:
+                near_line = f"\n<i>Near Zone (watch ±2%): {preview}</i>"
+        no_buy_block = (
+            f"🟡 <b>BUY NOW SIGNALS (0)</b>\n"
+            f"No fresh first-touch Index setups this week — stay parked in <b>{html.escape(IDLE_ETF)}</b>."
+            f"{near_line}\n\n"
+        )
+        current = _append_tg_chunk(chunks, current, no_buy_block)
+
+    # Open ETF positions — strictly Index-value triggered Phase 1 / Phase 2 guidance
+    open_hdr = f"💼 <b>OPEN ETF POSITIONS ({len(eval_open)})</b>\n"
+    if not eval_open:
+        current = _append_tg_chunk(chunks, current, open_hdr + "No open sector ETF positions currently tracked.\n")
+    else:
+        current = _append_tg_chunk(chunks, current, open_hdr)
+        for idx, p in enumerate(eval_open, start=1):
+            st_txt = str(p.get("action_status") or "")
+            st_up = st_txt.upper()
+            if "ARM 50W EMA NOW" in st_up:
+                icon = "🟢"
+            elif "EXIT 100% MONDAY" in st_up:
+                icon = "🔴"
+            elif "WATCH FRIDAY CLOSE" in st_up:
+                icon = "🟠"
+            elif "RIDE 50W" in st_up:
+                icon = "🟣"
+            elif "PHASE 1" in st_up:
+                icon = "🔵"
+            else:
+                icon = "⚪"
+
+            ema50_val = p.get("ema_50_idx")
+            ema50_txt = f" · 50W EMA {float(ema50_val):,.2f}" if ema50_val is not None else ""
+            instr_html = _md_inline_to_tg_html(p.get("next_instruction") or "")
+            block = (
+                f"{icon} <b>{idx}. {html.escape(str(p.get('etf_ticker', '')))}</b> "
+                f"({html.escape(str(p.get('index_name', '')))}) · <code>{html.escape(st_txt)}</code>\n"
+                f"• <b>Phase:</b> {html.escape(str(p.get('phase_label', '')))}\n"
+                f"• <b>Index:</b> Entry {float(p.get('index_entry_px') or 0.0):,.2f} → "
+                f"<b>{float(p.get('current_idx_px') or 0.0):,.2f}</b> "
+                f"({float(p.get('idx_ret_pct') or 0.0):+.1f}%) · Peak {float(p.get('peak_idx_high') or 0.0):,.2f}\n"
+                f"• <b>Levels (Index):</b> +{ARM_50W_PCT:.0f}% Arm {float(p.get('arm_target_idx') or 0.0):,.2f} · "
+                f"-{CAT_SL_PCT:.0f}% SL {float(p.get('cat_sl_idx') or 0.0):,.2f}{ema50_txt}\n"
+                f"• <b>ETF MTM:</b> {float(p.get('qty') or 0.0):g} sh @ ₹{float(p.get('current_etf_px') or 0.0):,.2f} = "
+                f"₹{float(p.get('mtm_value_inr') or 0.0):,.0f} "
+                f"(<b>{'+' if float(p.get('unrealized_pnl_inr') or 0.0) >= 0 else '-'}₹{abs(float(p.get('unrealized_pnl_inr') or 0.0)):,.0f}</b> / "
+                f"<b>{float(p.get('unrealized_pct') or 0.0):+.1f}%</b>)\n"
+                f"• <b>Tax:</b> {html.escape(str(p.get('ltcg_progress', '0d / 366d')))} "
+                f"({html.escape(str(p.get('tax_tier', 'STCG (20%)')))})\n"
+                f"<blockquote><i>{instr_html}</i></blockquote>\n\n"
+            )
+            current = _append_tg_chunk(chunks, current, block)
+
+    if current.strip():
+        chunks.append(current)
+    return chunks
+
+
+def send_etf_rotation_telegram_alerts(
+    scan_res: dict[str, Any],
+    eval_open: list[dict[str, Any]],
+    metrics: dict[str, Any],
+    settings: dict[str, Any],
+    *,
+    max_inav_spread_pct: float = 0.25,
+) -> tuple[bool, str]:
+    """Send formatted ETF Rotation signals & open-trade alerts to Telegram."""
+    from alerts import _post_telegram_messages
+
+    messages = format_etf_rotation_telegram_messages(
+        scan_res,
+        eval_open,
+        metrics,
+        max_inav_spread_pct=max_inav_spread_pct,
+    )
+    item_count = max(1, int(scan_res.get("buy_count") or 0) + len(eval_open))
+    return _post_telegram_messages(messages, settings, item_count)

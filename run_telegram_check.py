@@ -35,6 +35,16 @@ from data_manager import (
     get_holiday_source_status,
 )
 from scanner_service import scan_stock_universe
+from etf_rotation import (
+    EtfPortfolioCorruptedError,
+    IDLE_ETF as ETF_ROT_IDLE_ETF,
+    compute_etf_portfolio_metrics,
+    evaluate_etf_position,
+    fetch_latest_etf_price,
+    load_etf_portfolio,
+    scan_etf_rotation_watchlist,
+    send_etf_rotation_telegram_alerts,
+)
 from trade_tracker import (
     TradesFileCorruptedError,
     allocate_sniper_slots,
@@ -145,6 +155,7 @@ def main() -> None:
     parser.add_argument("--always-send-trades", action="store_true", help="Send Habit D open trade status even if no trigger today.")
     parser.add_argument("--skip-empty", action="store_true", help="Do not send a message when 0 Snipers match.")
     parser.add_argument("--holiday-aware", action="store_true", help="Run only on the week's effective NSE closing day (Thursday if Friday is a holiday).")
+    parser.add_argument("--skip-etf-rotation", action="store_true", help="Skip ETF Rotation (All-32 · Pool ÷ 4 · Ride 50W) Telegram check.")
     args = parser.parse_args()
 
     if args.holiday_aware:
@@ -213,6 +224,89 @@ def main() -> None:
             print(f"[HABIT D] {len(evals)} open trade(s) checked — no Step-1 Book or SL trigger today.")
     else:
         print("[HABIT D] No open trades logged in data/my_trades.json.")
+
+    if not args.skip_etf_rotation and has_tg:
+        _run_etf_rotation_alert_check(
+            settings,
+            etf_prices=etf_prices,
+            force_refresh=args.force_refresh,
+            always_send_trades=args.always_send_trades,
+            skip_empty=args.skip_empty,
+        )
+
+
+def _run_etf_rotation_alert_check(
+    settings: dict,
+    *,
+    etf_prices: dict[str, float | None] | None = None,
+    force_refresh: bool = False,
+    always_send_trades: bool = False,
+    skip_empty: bool = False,
+) -> None:
+    """Scan all 32 ETF Rotation indices (Index values only) + evaluate open ETF trades & send Telegram alert."""
+    try:
+        pf = load_etf_portfolio()
+    except EtfPortfolioCorruptedError as exc:
+        err_msg = f"🚨 CORRUPT ETF PORTFOLIO FILE: {exc} ETF Rotation checks halted."
+        print(err_msg)
+        send_telegram_text(err_msg, settings)
+        return
+
+    try:
+        scan_res = scan_etf_rotation_watchlist(force_refresh=force_refresh)
+        wmap = scan_res.get("weekly_map") or {}
+        nb_px = (etf_prices or {}).get(ETF_ROT_IDLE_ETF) or fetch_latest_etf_price(ETF_ROT_IDLE_ETF) or 270.0
+        open_raw = [p for p in pf.get("positions", []) if p.get("status") == "OPEN"]
+        px_cache: dict[str, float] = {}
+        for p in open_raw:
+            tk = str(p.get("etf_ticker", "")).upper()
+            if tk and tk not in px_cache:
+                val = fetch_latest_etf_price(tk)
+                if val and val > 0:
+                    px_cache[tk] = val
+        eval_open = [
+            evaluate_etf_position(
+                p,
+                wmap.get(str(p.get("index_name", "")).upper()),
+                px_cache.get(str(p.get("etf_ticker", "")).upper()),
+            )
+            for p in open_raw
+        ]
+        metrics = compute_etf_portfolio_metrics(
+            pf,
+            niftybees_live_px=float(nb_px),
+            evaluated_open_positions=eval_open,
+        )
+        buy_count = int(scan_res.get("buy_count") or 0)
+        actionable_open = [
+            e
+            for e in eval_open
+            if any(k in str(e.get("action_status", "")).upper() for k in ("ARM 50W EMA", "EXIT 100%", "WATCH FRIDAY", "NO DATA"))
+        ]
+        should_send = (
+            (buy_count > 0)
+            or bool(actionable_open)
+            or (float(metrics.get("tax_debt_inr") or 0.0) > 0)
+            or always_send_trades
+            or (not skip_empty)
+        )
+        if not should_send:
+            print(
+                f"[ETF ROTATION] {buy_count} BUY NOW, {len(actionable_open)} actionable open trade(s) — skipped (--skip-empty)."
+            )
+            return
+        ok, msg = send_etf_rotation_telegram_alerts(
+            scan_res,
+            eval_open,
+            metrics,
+            settings,
+            max_inav_spread_pct=float(pf["settings"].get("max_inav_spread_pct", 0.25)),
+        )
+        print(f"[ETF ROTATION TG] {ok}: {msg}")
+    except Exception as exc:
+        err_msg = f"⚠️ ETF ROTATION CHECK ERROR: {exc}"
+        print(err_msg)
+        send_telegram_text(err_msg, settings)
 
 
 if __name__ == "__main__":
