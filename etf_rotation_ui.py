@@ -451,7 +451,7 @@ def render_etf_rotation_tab() -> None:
                                     est_val, "BUY",
                                     brokerage_flat=float(settings.get("brokerage_flat_per_order", 0.0)),
                                     brokerage_pct=float(settings.get("brokerage_pct", 0.0)),
-                                    dp_charge_on_sell=float(settings.get("dp_charge_on_sell", 15.93)),
+                                    dp_charge_on_sell=float(settings.get("dp_charge_on_sell", 15.34)),
                                     is_equity_etf=bool(settings.get("is_equity_etf", True)),
                                 )
                                 st.caption(f"Est. Value: **₹{est_val:,.0f}** | Buy Charges: **₹{est_chg['total']:,.2f}** (Brok ₹{est_chg['brokerage']:.2f}, Stamp ₹{est_chg['stamp']:.2f})")
@@ -694,7 +694,7 @@ def render_etf_rotation_tab() -> None:
                                 sv, "SELL",
                                 brokerage_flat=float(settings.get("brokerage_flat_per_order", 0.0)),
                                 brokerage_pct=float(settings.get("brokerage_pct", 0.0)),
-                                dp_charge_on_sell=float(settings.get("dp_charge_on_sell", 15.93)),
+                                dp_charge_on_sell=float(settings.get("dp_charge_on_sell", 15.34)),
                                 is_equity_etf=bool(settings.get("is_equity_etf", True)),
                             )
                             st.caption(f"Sell Charges: **₹{schg['total']:,.2f}** (STT ₹{schg['stt']:.2f}, DP ₹{schg['dp']:.2f}, Brok ₹{schg['brokerage']:.2f})")
@@ -751,21 +751,44 @@ def render_etf_rotation_tab() -> None:
         with c_c:
             with st.container(border=True):
                 st.markdown("**Brokerage, Charges & Tax Settings**")
+                broker_presets = {
+                    "Zerodha HUF": (0.0, 0.0, 15.34),
+                    "Zerodha Female": (0.0, 0.0, 15.05),
+                    "Dhan": (0.0, 0.0, 14.75),
+                    "Custom": None,
+                }
+                cur_preset = str(settings.get("broker_preset", "Zerodha HUF"))
+                if cur_preset not in broker_presets:
+                    cur_preset = "Zerodha HUF"
                 with st.form("etf_cfg_form"):
+                    sel_preset = st.selectbox(
+                        "Broker Preset (Equity ETF Delivery)",
+                        options=list(broker_presets.keys()),
+                        index=list(broker_presets.keys()).index(cur_preset),
+                        help="Switching preset sets brokerage & sell-side DP charge (incl. 18% GST). Choose Custom for manual values.",
+                    )
                     s_brok_f = st.number_input("Brokerage Flat / Order (₹)", min_value=0.0, value=float(settings.get("brokerage_flat_per_order", 0.0)), step=5.0)
                     s_brok_p = st.number_input("Brokerage (%)", min_value=0.0, value=float(settings.get("brokerage_pct", 0.0)), step=0.01, format="%.3f")
-                    s_dp = st.number_input("DP Charge on Sell (₹)", min_value=0.0, value=float(settings.get("dp_charge_on_sell", 15.93)), step=1.0)
+                    s_dp = st.number_input("DP Charge on Sell (₹ incl. GST)", min_value=0.0, value=float(settings.get("dp_charge_on_sell", 15.34)), step=0.5, format="%.2f")
                     s_ltcg = st.number_input("Annual LTCG Exemption (₹)", min_value=0.0, value=float(settings.get("ltcg_exemption_inr", 125000.0)), step=25000.0)
                     s_inav = st.number_input("Max iNAV Spread Alert (%)", min_value=0.05, value=float(settings.get("max_inav_spread_pct", 0.25)), step=0.05)
+                    st.caption(
+                        "Auto-applied NSE Equity ETF taxes: **STT** `0.001%` SELL only · **Stamp** `0.015%` BUY only · "
+                        "**NSE Tx** `0.00297%` · **SEBI+IPFT** `0.0002%` · **GST** `18%` on (Brok+Tx+SEBI)"
+                    )
                     if st.form_submit_button("Save Rules & Charge Settings"):
+                        pvals = broker_presets.get(sel_preset)
+                        if pvals is not None and sel_preset != cur_preset:
+                            s_brok_f, s_brok_p, s_dp = pvals
                         update_etf_settings({
+                            "broker_preset": sel_preset,
                             "brokerage_flat_per_order": float(s_brok_f),
                             "brokerage_pct": float(s_brok_p),
                             "dp_charge_on_sell": float(s_dp),
                             "ltcg_exemption_inr": float(s_ltcg),
                             "max_inav_spread_pct": float(s_inav),
                         })
-                        st.success("Saved ETF brokerage & tax settings.")
+                        st.success(f"Saved {sel_preset} settings (Brokerage ₹{s_brok_f:.2f} / {s_brok_p:.3f}%, DP ₹{s_dp:.2f}).")
                         st.rerun()
 
         st.markdown("#### FY-by-FY Capital Gains Tax Ledger (STCG 20% · LTCG 12.5%)")

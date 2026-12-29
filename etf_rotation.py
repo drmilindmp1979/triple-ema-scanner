@@ -85,7 +85,7 @@ def calc_etf_side_charges(
     *,
     brokerage_flat: float = 0.0,
     brokerage_pct: float = 0.0,
-    dp_charge_on_sell: float = 15.93,
+    dp_charge_on_sell: float = 15.34,
     is_equity_etf: bool = True,
 ) -> dict[str, float]:
     """Calculate exact Indian NSE equity-ETF delivery charges for one leg."""
@@ -219,7 +219,8 @@ def default_etf_portfolio() -> dict[str, Any]:
             "idle_etf": IDLE_ETF,
             "brokerage_flat_per_order": 0.0,
             "brokerage_pct": 0.0,
-            "dp_charge_on_sell": 15.93,
+            "broker_preset": "Zerodha HUF",
+            "dp_charge_on_sell": 15.34,
             "ltcg_exemption_inr": 125000.0,
             "is_equity_etf": True,
             "max_inav_spread_pct": 0.25,
@@ -274,7 +275,7 @@ def _settings_charge_kwargs(settings: dict[str, Any]) -> dict[str, Any]:
     return {
         "brokerage_flat": float(settings.get("brokerage_flat_per_order", 0.0)),
         "brokerage_pct": float(settings.get("brokerage_pct", 0.0)),
-        "dp_charge_on_sell": float(settings.get("dp_charge_on_sell", 15.93)),
+        "dp_charge_on_sell": float(settings.get("dp_charge_on_sell", 15.34)),
         "is_equity_etf": bool(settings.get("is_equity_etf", True)),
     }
 
