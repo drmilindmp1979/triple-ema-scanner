@@ -926,9 +926,9 @@ def _fetch_watchlist_item_daily(disp: str, nse_name: str, yf_ticker: str | None,
                 return _normalize_ohlc_df(bf_df)
             live_df = live_df.copy()
             live_df.index = pd.to_datetime(live_df.index).tz_localize(None).normalize()
-            older = bf_df[bf_df.index < live_df.index.min()]
-            if not older.empty:
-                return _normalize_ohlc_df(pd.concat([older, live_df]).sort_index())
+            missing = bf_df[~bf_df.index.isin(live_df.index)]
+            if not missing.empty:
+                return _normalize_ohlc_df(pd.concat([missing, live_df]).sort_index())
         except Exception:
             pass
     return live_df
@@ -1007,7 +1007,7 @@ def import_index_history_csv(display_name: str, csv_bytes: bytes) -> tuple[int, 
             raise ValueError(f"CSV missing required column '{req}'. Found: {list(df.columns)}")
 
     parsed = pd.DataFrame({
-        "Date": pd.to_datetime(renamed["Date"], errors="coerce", dayfirst=True),
+        "Date": pd.to_datetime(renamed["Date"].astype(str).str.strip(), format="mixed", dayfirst=True, errors="coerce"),
         "Open": pd.to_numeric(renamed["Open"].astype(str).str.replace(",", ""), errors="coerce"),
         "High": pd.to_numeric(renamed["High"].astype(str).str.replace(",", ""), errors="coerce"),
         "Low": pd.to_numeric(renamed["Low"].astype(str).str.replace(",", ""), errors="coerce"),
@@ -1207,12 +1207,14 @@ def scan_etf_rotation_watchlist(
         rsi_ok = (rsi is None) or (rsi <= RSI_MAX)
         rs_ok = rs_lbl != "VALUE TRAP"
 
+        first_ok = bool(matched_ema and matched_first_touch)
         checks = (
             f"Stack {'✅' if is_bull else '❌'} | "
             f"Touch {'✅' if matched_ema else '❌'} | "
             f"Slope {'✅' if slope_ok else '❌'} | "
             f"RSI {'✅' if rsi_ok else '❌'} | "
-            f"RS {'✅' if rs_ok else '❌'}"
+            f"RS {'✅' if rs_ok else '❌'} | "
+            f"1st {'✅' if (not matched_ema or first_ok) else '❌'}"
         )
 
         if matched_ema and is_bull and slope_ok and rsi_ok and rs_ok and matched_first_touch:
