@@ -1273,7 +1273,7 @@ with tab_scan:
                 "- `BULLISH_STACK`: `50W > 100W > 200W`\n"
                 f"- Touch `200W` EMA (`±{_stk_z:.1f}%` · Swing `≥{_stk_sw:.0f}%`)\n"
                 "- Rising `200W` slope · Green / upper-half close · Not `VALUE TRAP`\n"
-                "- *Idle cash parked in **`{_stk_idle}`** (`0.001%` STT sell-only)*"
+                f"- *Idle cash parked in **`{_stk_idle}`** (`0.001%` STT sell-only)*"
             )
         with c_sr2:
             st.markdown(
@@ -1292,18 +1292,25 @@ with tab_scan:
                 "- Hold winners `>365d` for `20% STCG → 12.5% LTCG`"
             )
 
-    # Always-visible Portfolio KPI Strip (mirrors ETF Rotation)
+    # Always-visible Portfolio KPI Strip (mirrors ETF Rotation, with LIVE open stock MTM!)
     _stk_all_trades = _safe_load_trades_ui()
-    _stk_open_cnt = sum(
-        1 for t in _stk_all_trades
+    _stk_open_raw = [
+        t for t in _stk_all_trades
         if t.get("status") != "CLOSED" and str(t.get("playbook_key") or "LARGE_NEXT50").upper() == _active_pk
-    )
+    ]
+    _stk_open_cnt = len(_stk_open_raw)
+    _stk_eval_open = []
+    for _tr_k in _stk_open_raw:
+        _ok_k, _ = validate_trade_record(_tr_k)
+        if _ok_k:
+            _stk_eval_open.append(evaluate_habit_d_trade(_tr_k, load_trade_weekly_df(_tr_k["symbol"], _tr_k.get("asset_type", "STOCK"))))
     _stk_pf = load_stock_portfolio(_active_pk)
     _stk_budget_fb = float(load_portfolio_budget(playbook_key=_active_pk).get("total_pool_inr") or 1000000.0)
     _stk_metrics = compute_stock_portfolio_metrics(
         _stk_pf,
         playbook_key=_active_pk,
         all_trades=_stk_all_trades,
+        evaluated_open_trades=_stk_eval_open,
         fallback_pool_inr=_stk_budget_fb,
     )
     if _stk_metrics["tax_debt_inr"] > 0:
@@ -1789,26 +1796,14 @@ with tab_scan:
             )
 
         if not st.session_state.get("trades_file_corrupted"):
-            with st.container(border=True):
-                with st.container(horizontal=True):
-                    _pnl_note = f" (Realized: ₹{_tab_slot_summary['realized_pnl_inr']:+,.0f})" if _tab_slot_summary.get("realized_pnl_inr") else f"Pool ÷ {_v_div}"
-                    st.metric(f"{_v_idle} Effective Pool", f"₹{_tab_slot_summary['effective_pool_inr']:,.0f}", _pnl_note, border=True)
-                    st.metric(f"Target Slot ({round(100/_v_div)}%)", f"₹{_tab_slot_summary['trade_size_inr']:,.0f}", border=True)
-                    st.metric("Active Stock Risk", f"₹{_tab_slot_summary['deployed_inr']:,.0f}", f"{_tab_slot_summary['open_count']} open trade(s)", border=True)
-                    st.metric(
-                        f"Idle Pool ({_v_idle})",
-                        f"₹{_tab_slot_summary['available_cash_inr']:,.0f}",
-                        f"{_tab_slot_summary['full_slots_free']} full slot(s) ready",
-                        border=True,
-                    )
-                _sec_held_list = ", ".join(_tab_slot_summary["held_sectors"]) if _tab_slot_summary["held_sectors"] else "None"
-                st.caption(
-                    f"**4 Slot Priority Rules ({_view_prof['label']} · `{_v_idle}`):** "
-                    f"(1) Max `Pool ÷ {_v_div}` per stock — rotate profits back to `{_v_idle}` when 50% books at `+{_v_s1:.0f}%` · "
-                    f"(2) Never double-buy an already open stock · "
-                    f"(3) Prefer a **Fresh Sector** over already-held sectors (`{_sec_held_list}`) · "
-                    f"(4) Tie-break by Setup Score + Delivery `≥50%`."
-                )
+            _sec_held_list = ", ".join(_tab_slot_summary["held_sectors"]) if _tab_slot_summary["held_sectors"] else "None"
+            st.caption(
+                f"**4 Slot Priority Rules ({_view_prof['label']} · `{_v_idle}`):** "
+                f"(1) Max `Pool ÷ {_v_div}` (`₹{_tab_slot_summary['trade_size_inr']:,.0f}`) per stock — rotate profits back to `{_v_idle}` when 50% books at `+{_v_s1:.0f}%` · "
+                f"(2) Never double-buy an already open stock · "
+                f"(3) Prefer a **Fresh Sector** over held sectors (`{_sec_held_list}`) · "
+                f"(4) Tie-break by Setup Score + Delivery `≥50%`."
+            )
 
         with st.expander(f"+ Log a New Trade Manually ({_view_prof['label']})"):
             master_df_tr = _cached_equity_master()
@@ -1910,7 +1905,8 @@ with tab_scan:
                                     ev_tr.get("asset_type", "STOCK"),
                                     int(ev_tr.get("ema_period", 200)),
                                 )
-                                st.toast(f"Loaded {ev_tr['symbol']} with Habit D lines in Deep-Dive.")
+                                st.session_state["_stk_pending_subtab"] = "EMA · Volume · RSI Chart"
+                                st.rerun()
                             if st.button("Delete", key=f"tr_del_{ev_tr['id']}", icon=":material/delete:"):
                                 try:
                                     delete_trade(ev_tr["id"])
@@ -2016,7 +2012,9 @@ with tab_scan:
         render_stock_portfolio_subtab(
             playbook_key=_active_pk,
             all_trades=_stk_all_trades,
+            evaluated_open_trades=_stk_eval_open,
             fallback_pool_inr=_stk_budget_fb,
+            show_kpi_strip=False,
         )
 
 

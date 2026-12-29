@@ -30,6 +30,7 @@ def render_stock_portfolio_subtab(
     all_trades: list[dict[str, Any]],
     evaluated_open_trades: list[dict[str, Any]] | None = None,
     fallback_pool_inr: float = 0.0,
+    show_kpi_strip: bool = False,
 ) -> dict[str, Any]:
     """Render the complete Dhan Personal Portfolio, XIRR, Tax & Brokerage sub-tab and return computed metrics."""
     prof = get_strategy_profile_by_key(playbook_key)
@@ -57,14 +58,28 @@ def render_stock_portfolio_subtab(
             f"Log your real **DEPOSIT** below (e.g. `1000000`) to unlock exact **Pre/Post-Tax XIRR** for **{prof['label']}**."
         )
 
-    with st.container(border=True):
-        with st.container(horizontal=True):
-            st.metric("Total Live Pool (MTM)", f"₹{metrics['total_pool_inr']:,.0f}", f"Invested ₹{metrics['net_invested_inr']:,.0f} ({metrics['abs_ret_pct']:+.2f}%)", border=True)
-            st.metric(f"Next New Lot (Pool ÷ {metrics['divisor']})", f"₹{metrics['next_lot_inr']:,.0f}", f"{metrics['full_slots_free']} full slot(s) free", border=True)
-            st.metric(f"Idle {metrics['idle_etf']}", f"₹{metrics['idle_cash_inr']:,.0f}", f"Open MTM ₹{metrics['open_mtm_inr']:,.0f}", border=True)
-            st.metric("Portfolio XIRR (Post / Pre)", f"{metrics['xirr_post_pct']:.2f}%" if metrics["has_cashflows"] else "Log Deposit", f"Pre-tax {metrics['xirr_pre_pct']:.2f}%" if metrics["has_cashflows"] else "Needs cashflow date", border=True)
-            st.metric("STT + Brok + DP + Charges", f"₹{metrics['total_charges_inr']:,.0f}", f"STT ₹{metrics['total_stt_inr']:,.0f} · Brok ₹{metrics['total_brokerage_inr']:,.0f}", border=True)
-            st.metric("Est. Tax Due / Paid", f"₹{metrics['tax_due_total_inr']:,.0f}", f"Paid ₹{metrics['tax_paid_total_inr']:,.0f} · Unr ₹{metrics['est_unr_tax_inr']:,.0f}", border=True)
+    if show_kpi_strip:
+        with st.container(border=True):
+            with st.container(horizontal=True):
+                st.metric("Total Live Pool (MTM)", f"₹{metrics['total_pool_inr']:,.0f}", f"Invested ₹{metrics['net_invested_inr']:,.0f} ({metrics['abs_ret_pct']:+.2f}%)", border=True)
+                st.metric(f"Next New Lot (Pool ÷ {metrics['divisor']})", f"₹{metrics['next_lot_inr']:,.0f}", f"{metrics['full_slots_free']} full slot(s) free", border=True)
+                st.metric(f"Idle {metrics['idle_etf']}", f"₹{metrics['idle_cash_inr']:,.0f}", f"Open MTM ₹{metrics['open_mtm_inr']:,.0f}", border=True)
+                st.metric("Portfolio XIRR (Post / Pre)", f"{metrics['xirr_post_pct']:.2f}%" if metrics["has_cashflows"] else "Log Deposit", f"Pre-tax {metrics['xirr_pre_pct']:.2f}%" if metrics["has_cashflows"] else "Needs cashflow date", border=True)
+                st.metric("STT + Brok + DP + Charges", f"₹{metrics['total_charges_inr']:,.0f}", f"STT ₹{metrics['total_stt_inr']:,.0f} · Brok ₹{metrics['total_brokerage_inr']:,.0f}", border=True)
+                st.metric("Est. Tax Due / Paid", f"₹{metrics['tax_due_total_inr']:,.0f}", f"Paid ₹{metrics['tax_paid_total_inr']:,.0f} · Unr ₹{metrics['est_unr_tax_inr']:,.0f}", border=True)
+
+    st.markdown("#### Consolidated Holdings & Return Statement")
+    if metrics.get("holdings_rows"):
+        st.dataframe(
+            pd.DataFrame(metrics["holdings_rows"]),
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Cost ₹": st.column_config.NumberColumn(format="₹%,.0f"),
+                "Live MTM ₹": st.column_config.NumberColumn(format="₹%,.0f"),
+                "Gain / Loss ₹": st.column_config.NumberColumn(format="%+,.0f"),
+            },
+        )
 
     c_a, c_b, c_c = st.columns(3)
     with c_a:

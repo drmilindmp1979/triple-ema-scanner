@@ -430,4 +430,101 @@ def compute_stock_portfolio_metrics(
         "closed_win_pct": round((closed_wins / len(closed_trades) * 100.0), 1) if closed_trades else 0.0,
         "open_count": len(open_trades),
         "closed_rows": closed_rows,
+        "holdings_rows": _build_stock_holdings_rows(
+            open_trades=open_trades,
+            eval_by_id=eval_by_id,
+            ck=ck,
+            idle_etf=idle_etf,
+            idle_cash_inr=idle_cash_inr,
+            closed_count=len(closed_trades),
+            realized_net_pnl=realized_net_pnl,
+            total_pool=total_pool,
+            base_invested=base_invested,
+            abs_pnl_pre=abs_pnl_pre,
+            abs_ret_pct=abs_ret_pct,
+            xirr_post=xirr_post,
+            has_cashflows=has_cashflows,
+        ),
     }
+
+
+def _build_stock_holdings_rows(
+    *,
+    open_trades: list[dict[str, Any]],
+    eval_by_id: dict[str, dict[str, Any]],
+    ck: dict[str, Any],
+    idle_etf: str,
+    idle_cash_inr: float,
+    closed_count: int,
+    realized_net_pnl: float,
+    total_pool: float,
+    base_invested: float,
+    abs_pnl_pre: float,
+    abs_ret_pct: float,
+    xirr_post: float,
+    has_cashflows: bool,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = [
+        {
+            "Holding": f"{idle_etf} (Idle Cash)",
+            "Type": "ETF",
+            "Qty": "—",
+            "Avg Buy ₹": "—",
+            "Live ₹": "—",
+            "Cost ₹": round(idle_cash_inr, 0),
+            "Live MTM ₹": round(idle_cash_inr, 0),
+            "Gain / Loss ₹": 0.0,
+            "Return %": "0.00%",
+            "Tax Tier": "ETF (0.001% STT sell)",
+        }
+    ]
+    for t in open_trades:
+        bp = float(t.get("buy_price") or 0.0)
+        qty = _trade_qty(t)
+        rem_q = qty * 0.5 if (t.get("half_booked") and float(t.get("half_booked_price") or 0.0) > 0) else qty
+        bchg_tot = calc_stock_side_charges(bp * qty, "BUY", **ck)["total"]
+        rem_cost = bp * rem_q + (bchg_tot * (rem_q / qty) if qty > 0 else 0.0)
+        ev = eval_by_id.get(str(t.get("id"))) or {}
+        cur_px = float(ev.get("current_px") or bp)
+        rem_mtm = cur_px * rem_q
+        unr = rem_mtm - rem_cost
+        ret_p = (unr / rem_cost * 100.0) if rem_cost > 0 else 0.0
+        rows.append({
+            "Holding": str(t.get("symbol") or ""),
+            "Type": "STOCK (Open)",
+            "Qty": f"{rem_q:,.2f}",
+            "Avg Buy ₹": f"₹{bp:,.2f}",
+            "Live ₹": f"₹{cur_px:,.2f}",
+            "Cost ₹": round(rem_cost, 0),
+            "Live MTM ₹": round(rem_mtm, 0),
+            "Gain / Loss ₹": round(unr, 0),
+            "Return %": f"{ret_p:+.2f}%",
+            "Tax Tier": str(ev.get("tax_tier") or "STCG (20%)"),
+        })
+    if closed_count > 0 or abs(realized_net_pnl) > 0.5:
+        rows.append({
+            "Holding": f"Realized ({closed_count} closed)",
+            "Type": "CLOSED",
+            "Qty": "—",
+            "Avg Buy ₹": "—",
+            "Live ₹": "—",
+            "Cost ₹": 0.0,
+            "Live MTM ₹": 0.0,
+            "Gain / Loss ₹": round(realized_net_pnl, 0),
+            "Return %": "—",
+            "Tax Tier": "Settled in FY Ledger",
+        })
+    xirr_str = f" (XIRR {xirr_post:.2f}%)" if has_cashflows else ""
+    rows.append({
+        "Holding": "TOTAL PORTFOLIO",
+        "Type": "SUMMARY",
+        "Qty": "—",
+        "Avg Buy ₹": "—",
+        "Live ₹": "—",
+        "Cost ₹": round(base_invested, 0),
+        "Live MTM ₹": round(total_pool, 0),
+        "Gain / Loss ₹": round(abs_pnl_pre, 0),
+        "Return %": f"{abs_ret_pct:+.2f}%{xirr_str}",
+        "Tax Tier": "Pre-Liq. MTM",
+    })
+    return rows

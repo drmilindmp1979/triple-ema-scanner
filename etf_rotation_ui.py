@@ -733,6 +733,77 @@ def render_etf_rotation_tab() -> None:
     # SUB-TAB 3: PORTFOLIO LEDGER, XIRR, TAX & BROKERAGE
     # -----------------------------------------------------------------------
     elif _etf_subtab == "Portfolio, XIRR, Tax & Brokerage":
+        st.markdown("#### Consolidated Holdings & Return Statement")
+        _nb_qty_s = float(metrics.get("niftybees_qty") or 0.0)
+        _nb_mtm_s = float(metrics.get("niftybees_mtm_inr") or 0.0)
+        _nb_unr_s = float(metrics.get("niftybees_unreal_inr") or 0.0)
+        _nb_cost_s = _nb_mtm_s - _nb_unr_s
+        _nb_avg_s = (_nb_cost_s / _nb_qty_s) if _nb_qty_s > 0 else 0.0
+        _nb_ret_s = (_nb_unr_s / _nb_cost_s * 100.0) if _nb_cost_s > 0 else 0.0
+        _etf_hrows: list[dict[str, Any]] = [
+            {
+                "Holding": f"{IDLE_ETF} (Idle Cash)",
+                "Type": "ETF (Idle)",
+                "Qty": f"{_nb_qty_s:,.2f}" if _nb_qty_s > 0 else "—",
+                "Avg Buy ₹": f"₹{_nb_avg_s:,.2f}" if _nb_avg_s > 0 else "—",
+                "Live ₹": f"₹{nb_px:,.2f}",
+                "Cost ₹": round(_nb_cost_s, 0),
+                "Live MTM ₹": round(_nb_mtm_s, 0),
+                "Gain / Loss ₹": round(_nb_unr_s, 0),
+                "Return %": f"{_nb_ret_s:+.2f}%",
+                "Tax Tier": "ETF (0.001% STT sell)",
+            }
+        ]
+        for _ep in eval_open:
+            _ep_cost = float(_ep.get("total_cost") or _ep.get("buy_value") or 0.0)
+            _etf_hrows.append({
+                "Holding": f"{_ep.get('etf_ticker', '')} ({_ep.get('index_name', '')})",
+                "Type": "ETF (Open)",
+                "Qty": f"{float(_ep.get('qty') or 0.0):,.2f}",
+                "Avg Buy ₹": f"₹{float(_ep.get('buy_price') or 0.0):,.2f}",
+                "Live ₹": f"₹{float(_ep.get('current_etf_px') or 0.0):,.2f}",
+                "Cost ₹": round(_ep_cost, 0),
+                "Live MTM ₹": round(float(_ep.get("mtm_value_inr") or 0.0), 0),
+                "Gain / Loss ₹": round(float(_ep.get("unrealized_pnl_inr") or 0.0), 0),
+                "Return %": f"{float(_ep.get('unrealized_pct') or 0.0):+.2f}%",
+                "Tax Tier": str(_ep.get("tax_tier") or "STCG (20%)"),
+            })
+        if int(metrics.get("closed_count") or 0) > 0:
+            _etf_hrows.append({
+                "Holding": f"Realized ({metrics['closed_count']} closed)",
+                "Type": "CLOSED",
+                "Qty": "—",
+                "Avg Buy ₹": "—",
+                "Live ₹": "—",
+                "Cost ₹": 0.0,
+                "Live MTM ₹": 0.0,
+                "Gain / Loss ₹": round(float(metrics.get("realized_sector_pnl_inr") or 0.0) + float(metrics.get("realized_nb_pnl_inr") or 0.0), 0),
+                "Return %": "—",
+                "Tax Tier": "Settled in FY Ledger",
+            })
+        _etf_hrows.append({
+            "Holding": "TOTAL PORTFOLIO",
+            "Type": "SUMMARY",
+            "Qty": "—",
+            "Avg Buy ₹": "—",
+            "Live ₹": "—",
+            "Cost ₹": round(float(metrics.get("net_invested_inr") or 0.0), 0),
+            "Live MTM ₹": round(float(metrics.get("total_pool_inr") or 0.0), 0),
+            "Gain / Loss ₹": round(float(metrics.get("abs_pnl_pre_inr") or 0.0), 0),
+            "Return %": f"{float(metrics.get('abs_ret_pct') or 0.0):+.2f}% (XIRR {float(metrics.get('xirr_post_pct') or 0.0):.2f}%)",
+            "Tax Tier": "Post-Tax XIRR",
+        })
+        st.dataframe(
+            pd.DataFrame(_etf_hrows),
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Cost ₹": st.column_config.NumberColumn(format="₹%,.0f"),
+                "Live MTM ₹": st.column_config.NumberColumn(format="₹%,.0f"),
+                "Gain / Loss ₹": st.column_config.NumberColumn(format="%+,.0f"),
+            },
+        )
+
         c_a, c_b, c_c = st.columns(3)
         with c_a:
             with st.container(border=True):
