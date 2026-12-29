@@ -11,13 +11,14 @@ from typing import Any
 
 import requests
 
-from config import PORTFOLIO_CONFIG_FILE, SETTINGS_FILE, TRADES_FILE
+from config import ETF_PORTFOLIO_FILE, PORTFOLIO_CONFIG_FILE, SETTINGS_FILE, TRADES_FILE
 
 _SHA_CACHE: dict[str, str] = {}
 _BASE_HASH_CACHE: dict[str, str] = {}
 _SYNCED_REL_FILES: list[tuple[str, Path]] = [
     ("data/my_trades.json", TRADES_FILE),
     ("data/portfolio_config.json", PORTFOLIO_CONFIG_FILE),
+    ("data/etf_portfolio.json", ETF_PORTFOLIO_FILE),
 ]
 
 

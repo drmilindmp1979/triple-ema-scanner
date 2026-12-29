@@ -75,6 +75,7 @@ from trade_tracker import (
     mark_half_booked,
     save_portfolio_budget,
 )
+from etf_rotation_ui import render_etf_rotation_tab
 
 
 def _safe_load_trades_ui() -> list[dict[str, Any]]:
@@ -1200,12 +1201,13 @@ with st.sidebar:
 
 st.title("Triple Weekly EMA Scanner & NSE Index Radar")
 
-tab_scan, tab_deep, tab_bt, tab_trades, tab_cfg = st.tabs(
+tab_scan, tab_deep, tab_bt, tab_trades, tab_etf, tab_cfg = st.tabs(
     [
         ":material/radar: Live Scanner & Index Radar",
         ":material/candlestick_chart: Stock / Index Deep-Dive",
         ":material/analytics: Backtest & Accuracy Lab",
         ":material/account_balance_wallet: My Trades (Habit D)",
+        ":material/layers: ETF Rotation (All-32 · Pool ÷ 4)",
         ":material/settings: IPO Sync, Cache & Alerts",
     ]
 )
@@ -2141,7 +2143,14 @@ with tab_trades:
 
 
 # ===========================================================================
-# TAB 5: IPO SYNC, CACHE, WATCHLIST & ALERT SETTINGS
+# TAB 5: ETF ROTATION PLAYBOOK (ALL-32 · MTM POOL / 4 · RIDE 50W EMA)
+# ===========================================================================
+with tab_etf:
+    render_etf_rotation_tab()
+
+
+# ===========================================================================
+# TAB 6: IPO SYNC, CACHE, WATCHLIST & ALERT SETTINGS
 # ===========================================================================
 with tab_cfg:
     col_l, col_r = st.columns(2)

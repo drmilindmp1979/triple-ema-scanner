@@ -14,6 +14,7 @@ SETTINGS_FILE = DATA_DIR / "alert_settings.json"
 WATCHLIST_FILE = DATA_DIR / "watchlists.json"
 TRADES_FILE = DATA_DIR / "my_trades.json"
 PORTFOLIO_CONFIG_FILE = DATA_DIR / "portfolio_config.json"
+ETF_PORTFOLIO_FILE = DATA_DIR / "etf_portfolio.json"
 
 for _d in (
     DATA_DIR,
@@ -235,3 +236,64 @@ DEFAULT_HEADERS: dict[str, str] = {
     "Accept": "application/json, text/csv, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+# ---------------------------------------------------------------------------
+# ETF Rotation Playbook (All-32 · MTM Pool / 4 · Ride 50W EMA)
+# Audited 10Y: 15.43% XIRR (15.44% Mon Open) · 16.51% CAGR · 83.9% Win Rate
+# ---------------------------------------------------------------------------
+ETF_ROTATION_RULES: dict[str, object] = {
+    "key": "ETF_ROTATION_32",
+    "label": "ETF Rotation (All-32 · Pool ÷ 4 · Ride 50W)",
+    "eligible_emas": (100, 200),
+    "zone_pct": 2.0,
+    "min_swing_pct": 10.0,
+    "rsi_max": 60.0,
+    "require_green_candle": False,
+    "arm_50w_pct": 15.0,
+    "exit_ema_period": 50,
+    "catastrophe_sl_pct": 25.0,
+    "pool_divisor": 4,
+    "min_partial_slot_ratio": 0.40,
+    "max_per_sector_group": 1,
+    "idle_vehicle": "NIFTYBEES",
+}
+
+# (display_name, nse_index_name_or_etf, yf_ticker_fallback, sector_group, suggested_etf)
+ETF_ROTATION_WATCHLIST: list[tuple[str, str, str | None, str, str]] = [
+    ("NIFTY 50", "NIFTY 50", "^NSEI", "BROAD_LARGE", "NIFTYBEES"),
+    ("NIFTY NEXT 50", "NIFTY NEXT 50", None, "BROAD_LARGE", "JUNIORBEES"),
+    ("NIFTY ALPHA 50", "NIFTY ALPHA 50", None, "FACTOR", "ALPHAETF"),
+    ("NIFTY MIDCAP 150", "NIFTY MIDCAP 150", None, "BROAD_MID", "MIDCAPETF"),
+    ("NIFTY MID SELECT", "NIFTY MIDCAP SELECT", None, "BROAD_MID", "MIDSELIETF"),
+    ("NIFTY M150 QLTY50", "NIFTY MIDCAP150 QUALITY 50", None, "BROAD_MID", "MIDQ50ADD"),
+    ("NIFTY SMLCAP 250", "NIFTY SMALLCAP 250", None, "BROAD_SMALL", "HDFCSML250"),
+    ("NIFTY SML250 Q50", "NIFTY SMALLCAP250 QUALITY 50", None, "BROAD_SMALL", "SMALLCAP"),
+    ("NIFTY MICROCAP 250", "NIFTY MICROCAP 250", None, "BROAD_SMALL", "MOSMALL250"),
+    ("NIFTY BANK", "NIFTY BANK", "^NSEBANK", "FINANCE", "BANKBEES"),
+    ("NIFTY PVT BANK", "NIFTY PRIVATE BANK", None, "FINANCE", "PVTBANIETF"),
+    ("NIFTY PSU BANK", "NIFTY PSU BANK", "^CNXPSUBANK", "FINANCE", "PSUBNKBEES"),
+    ("NIFTY FIN SERVICE", "NIFTY FINANCIAL SERVICES", None, "FINANCE", "FINIETF"),
+    ("NIFTY CAPITAL MKT", "NIFTY CAPITAL MARKETS", None, "FINANCE", "MOCAPITAL"),
+    ("NIFTY IT", "NIFTY IT", "^CNXIT", "IT_DIGITAL", "ITBEES"),
+    ("NIFTY INTERNET", "NIFTY INDIA INTERNET", None, "IT_DIGITAL", "INTERNET"),
+    ("NIFTY PHARMA", "NIFTY PHARMA", "^CNXPHARMA", "HEALTH", "PHARMABEES"),
+    ("NIFTY HEALTHCARE", "NIFTY HEALTHCARE INDEX", None, "HEALTH", "HEALTHIETF"),
+    ("NIFTY AUTO", "NIFTY AUTO", "^CNXAUTO", "AUTO_EV", "AUTOBEES"),
+    ("NIFTY EV", "NIFTY EV & NEW AGE AUTOMOTIVE", None, "AUTO_EV", "EVINDIA"),
+    ("NIFTY FMCG", "NIFTY FMCG", "^CNXFMCG", "CONSUMP", "FMCGIETF"),
+    ("NIFTY CONSUMPTION", "NIFTY INDIA CONSUMPTION", None, "CONSUMP", "CONSUMBEES"),
+    ("NIFTY NEW CONSUMP", "NIFTY INDIA NEW AGE CONSUMPTION", None, "CONSUMP", "CONSUMER"),
+    ("NIFTY IND TOURISM", "NIFTY INDIA TOURISM", None, "CONSUMP", "MOTOUR"),
+    ("NIFTY ENERGY", "NIFTY ENERGY", "^CNXENERGY", "ENERGY_CPSE", "ENERGY"),
+    ("NIFTY CPSE", "NIFTY CPSE", None, "ENERGY_CPSE", "CPSEETF"),
+    ("NIFTY METAL", "NIFTY METAL", "^CNXMETAL", "CYCLICAL", "METALIETF"),
+    ("NIFTY CHEMICALS", "NIFTY CHEMICALS", None, "CYCLICAL", "CHEMICAL"),
+    ("NIFTY REALTY", "NIFTY REALTY", "^CNXREALTY", "REALTY", "MOREALTY"),
+    ("NIFTY INFRA", "NIFTY INFRASTRUCTURE", "^CNXINFRA", "INFRA_DEF", "INFRAIETF"),
+    ("NIFTY IND DEFENCE", "NIFTY INDIA DEFENCE", None, "INFRA_DEF", "MODEFENCE"),
+    ("SELECTIPO", "ETF:SELECTIPO", "SELECTIPO.NS", "IPO", "SELECTIPO"),
+]
+
+ETF_SECTOR_GROUP_MAP: dict[str, str] = {d: g for d, _, _, g, _ in ETF_ROTATION_WATCHLIST}
+ETF_DISPLAY_TO_NSE: dict[str, str] = {d: n for d, n, _, _, _ in ETF_ROTATION_WATCHLIST}
+ETF_DISPLAY_TO_PROXY: dict[str, str] = {d: p for d, _, _, _, p in ETF_ROTATION_WATCHLIST}

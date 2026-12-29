@@ -449,6 +449,7 @@ def run_niftybees_portfolio(
     realized_legs: list[dict] = []
     taken_logs: list[dict] = []
     tax_engine = IndianTaxEngine(ltcg_exemption_inr=ltcg_exemption_inr)
+    tax_debt = 0.0
     current_fy = fy_label(weekly_grid[0])
     taken = taken_tp12 = taken_sl = topup_i = 0
     processed: set[pd.Timestamp] = set()
@@ -496,17 +497,25 @@ def run_niftybees_portfolio(
                 total += ((lg["buy_val"] * lg["_sc"]) / lg["entry_px"]) * cur_c
         return total
 
+    def _pay_tax_debt(dt: pd.Timestamp) -> None:
+        nonlocal tax_debt
+        if tax_debt > 1e-6:
+            drawn_t = sell_nifty(tax_debt, dt)
+            tax_debt = max(0.0, tax_debt - drawn_t)
+
     for cur in weekly_grid:
         wk_fy = fy_label(cur)
         if annual_tax_settlement and wk_fy != current_fy:
             tax_due = tax_engine.settle_fy(current_fy)
             if tax_due > 0:
-                sell_nifty(tax_due, cur)
+                tax_debt += tax_due
+                _pay_tax_debt(cur)
             current_fy = wk_fy
 
         while topup_i < len(topup_dates) and topup_dates[topup_i] <= cur:
             buy_nifty(annual_topup, cur)
             topup_i += 1
+        _pay_tax_debt(cur)
         nop = []
         for p in open_pos:
             rem = []
@@ -529,6 +538,7 @@ def run_niftybees_portfolio(
                 p["lp"] = rem
                 nop.append(p)
         open_pos = nop
+        _pay_tax_debt(cur)
 
         due = []
         for k in sorted(cbd):
@@ -594,8 +604,10 @@ def run_niftybees_portfolio(
 
     if annual_tax_settlement:
         final_tax = tax_engine.settle_fy(current_fy)
-        fpost = fpre - final_tax
+        tax_debt += final_tax
+        fpost = fpre - tax_debt
         total_tax = tax_engine.total_tax_paid
+        tax_debt = 0.0
     else:
         rdf = pd.DataFrame(realized_legs)
         rdf["fy"] = rdf["sell_date"].apply(fy_label)
