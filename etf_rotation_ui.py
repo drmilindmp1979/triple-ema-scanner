@@ -214,7 +214,7 @@ def render_etf_rotation_tab() -> None:
     # Strict Rules Card — always visible so user never has to remember anything
     with st.container(border=True):
         st.markdown(
-            "**Strict Locked Rules (Audited 10Y: `15.43%` XIRR · `16.51%` CAGR · `83.9%` Win Rate · `DIFF = ₹0.00`)**"
+            "**Strict Locked Rules (Audited 10Y · Zerodha HUF: `15.04%` Post-Tax XIRR · `15.79%` Pre-Tax · `82.1%` Win Rate · `DIFF = ₹0.00`)**"
         )
         c_r1, c_r2, c_r3 = st.columns(3)
         with c_r1:
