@@ -196,6 +196,33 @@ def _cached_equity_master() -> pd.DataFrame:
     return fetch_equity_master(force_refresh=False)
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_trade_weekly_df(symbol: str, asset_type: str = "STOCK") -> pd.DataFrame:
+    return load_trade_weekly_df(symbol, asset_type)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_deep_dive(
+    identifier: str,
+    asset_type: str,
+    zone_pct: float,
+    min_swing_away_pct: float,
+    universe_name: str,
+) -> dict[str, Any]:
+    return load_single_asset_deep_dive(
+        identifier,
+        asset_type=asset_type,
+        zone_pct=zone_pct,
+        min_swing_away_pct=min_swing_away_pct,
+        universe_name=universe_name,
+    )
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _cached_earnings_info(symbol: str) -> dict[str, Any]:
+    return fetch_upcoming_earnings_info(symbol)
+
+
 def _verdict_badge_label(verdict: str) -> str:
     if "CONFIRMED BUY" in verdict:
         return f":green-badge[{verdict}]"
@@ -477,6 +504,7 @@ def _build_deep_dive_chart(
         template="plotly_dark",
         paper_bgcolor="#0F172A",
         plot_bgcolor="#0F172A",
+        dragmode="pan",
         xaxis_rangeslider_visible=False,
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0},
         margin={"l": 20, "r": 20, "t": 60, "b": 20},
@@ -715,7 +743,7 @@ def _render_alerts_table(
             _cat_trig = float(item.get("cat_trigger_px") or round(_entry_px * (1.0 - _cat_pct / 100.0), 2))
             _cat_lim = float(item.get("cat_limit_px") or round(_cat_trig * 0.98, 2))
             _qty_est = int(_alloc_inr // _entry_px) if (_alloc_inr > 0 and _entry_px > 0) else 0
-            _e_info = fetch_upcoming_earnings_info(item["symbol"]) if asset_type == "STOCK" else {"earnings_within_7d": False}
+            _e_info = _cached_earnings_info(item["symbol"]) if asset_type == "STOCK" else {"earnings_within_7d": False}
 
             if "PRIORITY BUY" in _slot_rec and "Fresh Sector" in _slot_rec:
                 _slot_badge = f":green-badge[PRIORITY #{idx} · Fresh Sector]"
@@ -1303,7 +1331,7 @@ with tab_scan:
     for _tr_k in _stk_open_raw:
         _ok_k, _ = validate_trade_record(_tr_k)
         if _ok_k:
-            _stk_eval_open.append(evaluate_habit_d_trade(_tr_k, load_trade_weekly_df(_tr_k["symbol"], _tr_k.get("asset_type", "STOCK"))))
+            _stk_eval_open.append(evaluate_habit_d_trade(_tr_k, _cached_trade_weekly_df(_tr_k["symbol"], _tr_k.get("asset_type", "STOCK"))))
     _stk_pf = load_stock_portfolio(_active_pk)
     _stk_budget_fb = float(load_portfolio_budget(playbook_key=_active_pk).get("total_pool_inr") or 1000000.0)
     _stk_metrics = compute_stock_portfolio_metrics(
@@ -1566,12 +1594,14 @@ with tab_scan:
                 _dd_zone = float(_dd_prof["zone_pct"]) if playbook_lock else zone_pct
                 _dd_swing = float(_dd_prof["min_swing_pct"]) if playbook_lock else min_swing_pct
                 with st.spinner(f"Loading weekly structure & touch history for {dd_identifier}..."):
-                    dd_data = load_single_asset_deep_dive(
+                    if load_dd:
+                        _cached_deep_dive.clear()
+                    dd_data = _cached_deep_dive(
                         dd_identifier,
-                        asset_type=dd_type or "STOCK",
-                        zone_pct=_dd_zone,
-                        min_swing_away_pct=_dd_swing,
-                        universe_name=_dd_uni,
+                        dd_type or "STOCK",
+                        _dd_zone,
+                        _dd_swing,
+                        _dd_uni,
                     )
 
                 if "error" in dd_data:
@@ -1678,7 +1708,15 @@ with tab_scan:
                         }
 
                     fig = _build_deep_dive_chart(dd_identifier, wdf, focus_ema, completed_eps, zone_pct, habit_d_levels=hd_levels)
-                    st.plotly_chart(fig, config={"scrollZoom": False})
+                    st.plotly_chart(
+                        fig,
+                        width="stretch",
+                        config={
+                            "scrollZoom": True,
+                            "displayModeBar": True,
+                            "modeBarButtonsToRemove": ["lasso2d", "select2d"],
+                        },
+                    )
 
                     # Conclusion 1 Table
                     st.subheader(f"What Happened Earlier Whenever {dd_identifier} Touched the {focus_ema}W EMA")
@@ -1860,7 +1898,7 @@ with tab_scan:
         if open_trades:
             evaluated_open: list[dict[str, Any]] = []
             for tr in open_trades:
-                w_tr = load_trade_weekly_df(tr["symbol"], tr.get("asset_type", "STOCK"))
+                w_tr = _cached_trade_weekly_df(tr["symbol"], tr.get("asset_type", "STOCK"))
                 evaluated_open.append(evaluate_habit_d_trade(tr, w_tr))
 
             phase1_cnt = sum(1 for x in evaluated_open if not x.get("half_booked"))
@@ -1894,7 +1932,7 @@ with tab_scan:
                             st.markdown(f":blue-badge[{_tr_pb_lbl} · +{_tr_s1:.0f}%/-{_tr_tr:.0f}%]")
                             st.markdown(f":gray-badge[{ev_tr['tax_tier']} · {ev_tr['ltcg_progress']}]")
                             if not ev_tr.get("invalid_trade") and not ev_tr.get("half_booked") and ev_tr.get("asset_type", "STOCK") == "STOCK":
-                                _tr_earn = fetch_upcoming_earnings_info(ev_tr["symbol"])
+                                _tr_earn = _cached_earnings_info(ev_tr["symbol"])
                                 if _tr_earn.get("earnings_within_7d"):
                                     st.markdown(f":orange-badge[⚠ EARNINGS IN {_tr_earn.get('days_away')}D ({_tr_earn.get('earnings_date')})]")
                     with c_tb:

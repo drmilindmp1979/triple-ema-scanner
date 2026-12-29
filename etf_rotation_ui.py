@@ -182,6 +182,7 @@ def _build_etf_3panel_chart(
         template="plotly_dark",
         paper_bgcolor="#0F172A",
         plot_bgcolor="#0F172A",
+        dragmode="pan",
         height=760,
         margin={"l": 20, "r": 20, "t": 45, "b": 20},
         xaxis_rangeslider_visible=False,
@@ -190,11 +191,16 @@ def _build_etf_3panel_chart(
     return fig
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_etf_price(ticker: str) -> float | None:
+    return fetch_latest_etf_price(ticker)
+
+
 def _get_live_niftybees_px(scan_wmap: dict[str, pd.DataFrame], fallback: float = 270.0) -> float:
     cached = st.session_state.get("etf_rot_nb_px")
     if cached and float(cached) > 0:
         return float(cached)
-    px = fetch_latest_etf_price(IDLE_ETF)
+    px = _cached_etf_price(IDLE_ETF)
     if px and px > 0:
         st.session_state["etf_rot_nb_px"] = float(px)
         return float(px)
@@ -606,7 +612,15 @@ def render_etf_rotation_tab() -> None:
                 st.metric("Pace RVOL", f"{float(rvol_m):.2f}x" if pd.notna(rvol_m) else "N/A", border=True)
 
             fig = _build_etf_3panel_chart(chart_title, chart_df, selected_ema=int(sel_ema), zone_pct=ZONE_PCT, pos_levels=pos_lvls, lookback_bars=lb_bars)
-            st.plotly_chart(fig, width="stretch")
+            st.plotly_chart(
+                fig,
+                width="stretch",
+                config={
+                    "scrollZoom": True,
+                    "displayModeBar": True,
+                    "modeBarButtonsToRemove": ["lasso2d", "select2d"],
+                },
+            )
 
             # Also show quick side-by-side comparison caption if ETF has fewer weeks than Index
             if ch_src and ch_src.startswith("ETF"):

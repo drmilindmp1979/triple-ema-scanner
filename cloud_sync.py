@@ -77,7 +77,7 @@ def _fetch_remote_file(cfg: dict[str, str], rel_path: str) -> tuple[str | None, 
             url,
             headers=_gh_headers(cfg["token"]),
             params={"ref": cfg["branch"]},
-            timeout=12,
+            timeout=4,
         )
         if resp.status_code == 404:
             return None, None, "not_found"
@@ -92,7 +92,10 @@ def _fetch_remote_file(cfg: dict[str, str], rel_path: str) -> tuple[str | None, 
             _BASE_HASH_CACHE[rel_path] = hashlib.sha256(text.encode("utf-8")).hexdigest()
         return text, sha, "ok"
     except Exception as exc:
-        return None, None, f"GitHub GET failed: {exc}"
+        err_s = str(exc)
+        if "NameResolutionError" in err_s or "Failed to resolve" in err_s or "ConnectionError" in err_s:
+            return None, None, "Offline / DNS unreachable (api.github.com) — using local data."
+        return None, None, f"GitHub GET failed: {err_s[:120]}"
 
 
 def pull_json_from_github(rel_path: str, local_path: Path) -> tuple[bool, str]:
@@ -306,6 +309,8 @@ def sync_all_from_github() -> tuple[bool, str]:
         ok, msg = pull_json_from_github(rel_path, local_path)
         all_ok = all_ok and ok
         msgs.append(msg)
+        if not ok and "Offline / DNS unreachable" in msg:
+            break
     return all_ok, " | ".join(msgs)
 
 
