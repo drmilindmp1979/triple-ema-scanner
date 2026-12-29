@@ -71,16 +71,27 @@ def test_watchlist_has_exact_32_entries() -> None:
 
 
 def test_etf_statutory_charges_accuracy() -> None:
-    # Buy ₹2,50,000 equity ETF, Rs 0 brokerage (Zerodha HUF): stamp 0.015% (37.50), exch+sebi+GST
-    buy_c = calc_etf_side_charges(250000.0, "BUY", brokerage_flat=0.0, dp_charge_on_sell=15.34, is_equity_etf=True)
+    # Zerodha HUF Buy ₹2,50,000 equity ETF: min(₹20, 0.1% = ₹250) = ₹20 brokerage + stamp 0.015% (37.50) + exch+sebi+GST
+    buy_huf = calc_etf_side_charges(250000.0, "BUY", brokerage_flat=20.0, brokerage_pct=0.1, brokerage_is_lower_of=True, dp_charge_on_sell=15.34, is_equity_etf=True)
+    assert buy_huf["brokerage"] == pytest.approx(20.0)
+    assert buy_huf["stt"] == 0.0
+    assert buy_huf["stamp"] == pytest.approx(37.50)
+    assert buy_huf["dp"] == 0.0
+
+    # Small ₹10,000 Zerodha HUF Buy: min(₹20, 0.1% = ₹10) = ₹10 brokerage
+    buy_small = calc_etf_side_charges(10000.0, "BUY", brokerage_flat=20.0, brokerage_pct=0.1, brokerage_is_lower_of=True, dp_charge_on_sell=15.34, is_equity_etf=True)
+    assert buy_small["brokerage"] == pytest.approx(10.0)
+
+    # Buy ₹2,50,000 equity ETF, Rs 0 brokerage (Individual/Dhan): stamp 0.015% (37.50), exch+sebi+GST
+    buy_c = calc_etf_side_charges(250000.0, "BUY", brokerage_flat=0.0, brokerage_pct=0.0, dp_charge_on_sell=15.34, is_equity_etf=True)
     assert buy_c["stt"] == 0.0
     assert buy_c["stamp"] == pytest.approx(37.50)
     assert buy_c["dp"] == 0.0
     assert buy_c["brokerage"] == 0.0
     assert buy_c["total"] > 37.50
 
-    # Sell ₹3,00,000 equity ETF: STT = 0.001% (3.00), Zerodha HUF DP = 15.34 (13 + 18% GST), Brokerage = 20 + 18% GST
-    sell_c = calc_etf_side_charges(300000.0, "SELL", brokerage_flat=20.0, dp_charge_on_sell=15.34, is_equity_etf=True)
+    # Sell ₹3,00,000 equity ETF (Zerodha HUF): STT = 0.001% (3.00), DP = 15.34 (13 + 18% GST), Brokerage = min(20, 300) = 20
+    sell_c = calc_etf_side_charges(300000.0, "SELL", brokerage_flat=20.0, brokerage_pct=0.1, brokerage_is_lower_of=True, dp_charge_on_sell=15.34, is_equity_etf=True)
     assert sell_c["stt"] == pytest.approx(3.00)
     assert sell_c["stamp"] == 0.0
     assert sell_c["dp"] == pytest.approx(15.34)

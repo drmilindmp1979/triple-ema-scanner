@@ -83,8 +83,9 @@ def calc_etf_side_charges(
     trade_value: float,
     side: str,  # "BUY" or "SELL"
     *,
-    brokerage_flat: float = 0.0,
-    brokerage_pct: float = 0.0,
+    brokerage_flat: float = 20.0,
+    brokerage_pct: float = 0.1,
+    brokerage_is_lower_of: bool = True,
     dp_charge_on_sell: float = 15.34,
     is_equity_etf: bool = True,
 ) -> dict[str, float]:
@@ -93,7 +94,13 @@ def calc_etf_side_charges(
     if v <= 0.0:
         return {"brokerage": 0.0, "stt": 0.0, "stamp": 0.0, "exch": 0.0, "sebi": 0.0, "gst": 0.0, "dp": 0.0, "total": 0.0}
     side_u = side.upper().strip()
-    brok = max(0.0, float(brokerage_flat)) + v * (max(0.0, float(brokerage_pct)) / 100.0)
+    b_flat = max(0.0, float(brokerage_flat))
+    b_pct_amt = v * (max(0.0, float(brokerage_pct)) / 100.0)
+    if brokerage_is_lower_of and b_flat > 0.0 and b_pct_amt > 0.0:
+        # Zerodha HUF / non-individual rule: 0.1% or Rs 20 per executed order, whichever is LOWER
+        brok = min(b_flat, b_pct_amt)
+    else:
+        brok = b_flat + b_pct_amt
     # Equity ETFs in India: STT = 0.001% on SELL delivery only (stocks are 0.1% both sides)
     stt = (0.00001 * v) if (is_equity_etf and side_u == "SELL") else 0.0
     stamp = (0.00015 * v) if side_u == "BUY" else 0.0
@@ -217,8 +224,9 @@ def default_etf_portfolio() -> dict[str, Any]:
         "settings": {
             "pool_divisor": POOL_DIVISOR,
             "idle_etf": IDLE_ETF,
-            "brokerage_flat_per_order": 0.0,
-            "brokerage_pct": 0.0,
+            "brokerage_flat_per_order": 20.0,
+            "brokerage_pct": 0.1,
+            "brokerage_is_lower_of": True,
             "broker_preset": "Zerodha HUF",
             "dp_charge_on_sell": 15.34,
             "ltcg_exemption_inr": 125000.0,
@@ -273,8 +281,9 @@ def save_etf_portfolio(data: dict[str, Any], path: Path = ETF_PORTFOLIO_FILE) ->
 
 def _settings_charge_kwargs(settings: dict[str, Any]) -> dict[str, Any]:
     return {
-        "brokerage_flat": float(settings.get("brokerage_flat_per_order", 0.0)),
-        "brokerage_pct": float(settings.get("brokerage_pct", 0.0)),
+        "brokerage_flat": float(settings.get("brokerage_flat_per_order", 20.0)),
+        "brokerage_pct": float(settings.get("brokerage_pct", 0.1)),
+        "brokerage_is_lower_of": bool(settings.get("brokerage_is_lower_of", True)),
         "dp_charge_on_sell": float(settings.get("dp_charge_on_sell", 15.34)),
         "is_equity_etf": bool(settings.get("is_equity_etf", True)),
     }

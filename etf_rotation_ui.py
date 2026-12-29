@@ -449,8 +449,9 @@ def render_etf_rotation_tab() -> None:
                                 est_val = buy_px * buy_qty
                                 est_chg = calc_etf_side_charges(
                                     est_val, "BUY",
-                                    brokerage_flat=float(settings.get("brokerage_flat_per_order", 0.0)),
-                                    brokerage_pct=float(settings.get("brokerage_pct", 0.0)),
+                                    brokerage_flat=float(settings.get("brokerage_flat_per_order", 20.0)),
+                                    brokerage_pct=float(settings.get("brokerage_pct", 0.1)),
+                                    brokerage_is_lower_of=bool(settings.get("brokerage_is_lower_of", True)),
                                     dp_charge_on_sell=float(settings.get("dp_charge_on_sell", 15.34)),
                                     is_equity_etf=bool(settings.get("is_equity_etf", True)),
                                 )
@@ -692,8 +693,9 @@ def render_etf_rotation_tab() -> None:
                             sv = ex_px * float(p["qty"])
                             schg = calc_etf_side_charges(
                                 sv, "SELL",
-                                brokerage_flat=float(settings.get("brokerage_flat_per_order", 0.0)),
-                                brokerage_pct=float(settings.get("brokerage_pct", 0.0)),
+                                brokerage_flat=float(settings.get("brokerage_flat_per_order", 20.0)),
+                                brokerage_pct=float(settings.get("brokerage_pct", 0.1)),
+                                brokerage_is_lower_of=bool(settings.get("brokerage_is_lower_of", True)),
                                 dp_charge_on_sell=float(settings.get("dp_charge_on_sell", 15.34)),
                                 is_equity_etf=bool(settings.get("is_equity_etf", True)),
                             )
@@ -752,9 +754,10 @@ def render_etf_rotation_tab() -> None:
             with st.container(border=True):
                 st.markdown("**Brokerage, Charges & Tax Settings**")
                 broker_presets = {
-                    "Zerodha HUF": (0.0, 0.0, 15.34),
-                    "Zerodha Female": (0.0, 0.0, 15.05),
-                    "Dhan": (0.0, 0.0, 14.75),
+                    "Zerodha HUF": (20.0, 0.1, 15.34, True),
+                    "Zerodha Individual": (0.0, 0.0, 15.34, False),
+                    "Zerodha Female": (0.0, 0.0, 15.05, False),
+                    "Dhan": (0.0, 0.0, 14.75, False),
                     "Custom": None,
                 }
                 cur_preset = str(settings.get("broker_preset", "Zerodha HUF"))
@@ -765,10 +768,15 @@ def render_etf_rotation_tab() -> None:
                         "Broker Preset (Equity ETF Delivery)",
                         options=list(broker_presets.keys()),
                         index=list(broker_presets.keys()).index(cur_preset),
-                        help="Switching preset sets brokerage & sell-side DP charge (incl. 18% GST). Choose Custom for manual values.",
+                        help="Zerodha HUF / Trust / Corporate: lower of ₹20 or 0.1% per executed order + DP ₹15.34 on sell. Switching preset applies exact rates.",
                     )
-                    s_brok_f = st.number_input("Brokerage Flat / Order (₹)", min_value=0.0, value=float(settings.get("brokerage_flat_per_order", 0.0)), step=5.0)
-                    s_brok_p = st.number_input("Brokerage (%)", min_value=0.0, value=float(settings.get("brokerage_pct", 0.0)), step=0.01, format="%.3f")
+                    s_brok_f = st.number_input("Brokerage Flat / Order (₹)", min_value=0.0, value=float(settings.get("brokerage_flat_per_order", 20.0)), step=5.0)
+                    s_brok_p = st.number_input("Brokerage (%)", min_value=0.0, value=float(settings.get("brokerage_pct", 0.1)), step=0.01, format="%.3f")
+                    s_lower = st.checkbox(
+                        "Lower of Flat ₹ / % (Zerodha HUF rule)",
+                        value=bool(settings.get("brokerage_is_lower_of", True)),
+                        help="If checked, brokerage = min(Flat ₹, % of order value). Unchecked = Flat + %.",
+                    )
                     s_dp = st.number_input("DP Charge on Sell (₹ incl. GST)", min_value=0.0, value=float(settings.get("dp_charge_on_sell", 15.34)), step=0.5, format="%.2f")
                     s_ltcg = st.number_input("Annual LTCG Exemption (₹)", min_value=0.0, value=float(settings.get("ltcg_exemption_inr", 125000.0)), step=25000.0)
                     s_inav = st.number_input("Max iNAV Spread Alert (%)", min_value=0.05, value=float(settings.get("max_inav_spread_pct", 0.25)), step=0.05)
@@ -779,16 +787,18 @@ def render_etf_rotation_tab() -> None:
                     if st.form_submit_button("Save Rules & Charge Settings"):
                         pvals = broker_presets.get(sel_preset)
                         if pvals is not None and sel_preset != cur_preset:
-                            s_brok_f, s_brok_p, s_dp = pvals
+                            s_brok_f, s_brok_p, s_dp, s_lower = pvals
                         update_etf_settings({
                             "broker_preset": sel_preset,
                             "brokerage_flat_per_order": float(s_brok_f),
                             "brokerage_pct": float(s_brok_p),
+                            "brokerage_is_lower_of": bool(s_lower),
                             "dp_charge_on_sell": float(s_dp),
                             "ltcg_exemption_inr": float(s_ltcg),
                             "max_inav_spread_pct": float(s_inav),
                         })
-                        st.success(f"Saved {sel_preset} settings (Brokerage ₹{s_brok_f:.2f} / {s_brok_p:.3f}%, DP ₹{s_dp:.2f}).")
+                        mode_s = "min" if s_lower else "+"
+                        st.success(f"Saved {sel_preset} settings (Brokerage {mode_s}(₹{s_brok_f:.2f}, {s_brok_p:.3f}%), DP ₹{s_dp:.2f}).")
                         st.rerun()
 
         st.markdown("#### FY-by-FY Capital Gains Tax Ledger (STCG 20% · LTCG 12.5%)")
