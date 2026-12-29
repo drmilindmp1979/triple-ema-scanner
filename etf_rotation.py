@@ -20,13 +20,18 @@ import yfinance as yf
 
 from cloud_sync import is_github_sync_enabled, push_json_to_github
 from config import (
+    DATA_DIR,
     ETF_DISPLAY_TO_NSE,
     ETF_DISPLAY_TO_PROXY,
     ETF_PORTFOLIO_FILE,
     ETF_ROTATION_RULES,
     ETF_ROTATION_WATCHLIST,
     ETF_SECTOR_GROUP_MAP,
+    INDEX_CACHE_DIR,
 )
+
+INDEX_BACKFILL_DIR = DATA_DIR / "index_backfill"
+INDEX_BACKFILL_DIR.mkdir(parents=True, exist_ok=True)
 from data_manager import (
     _normalize_ohlc_df,
     _nse_session,
@@ -910,7 +915,23 @@ def _fetch_watchlist_item_daily(disp: str, nse_name: str, yf_ticker: str | None,
             return _normalize_ohlc_df(raw)
         except Exception:
             return pd.DataFrame()
-    return fetch_index_ohlc(nse_name, years=10, force_refresh=force_refresh, nse_session=sess)
+    live_df = fetch_index_ohlc(nse_name, years=10, force_refresh=force_refresh, nse_session=sess)
+    # Prepend any official pre-launch / archived backfill committed in data/index_backfill/
+    bf_path = INDEX_BACKFILL_DIR / f"{_safe_slug(nse_name)}.parquet"
+    if bf_path.exists():
+        try:
+            bf_df = pd.read_parquet(bf_path)
+            bf_df.index = pd.to_datetime(bf_df.index).tz_localize(None).normalize()
+            if live_df.empty:
+                return _normalize_ohlc_df(bf_df)
+            live_df = live_df.copy()
+            live_df.index = pd.to_datetime(live_df.index).tz_localize(None).normalize()
+            older = bf_df[bf_df.index < live_df.index.min()]
+            if not older.empty:
+                return _normalize_ohlc_df(pd.concat([older, live_df]).sort_index())
+        except Exception:
+            pass
+    return live_df
 
 
 def fetch_latest_etf_price(ticker: str) -> float | None:
@@ -1013,6 +1034,8 @@ def import_index_history_csv(display_name: str, csv_bytes: bytes) -> tuple[int, 
 
     merged = _normalize_ohlc_df(merged)
     merged.to_parquet(cache_path)
+    # Also persist uploaded older rows to data/index_backfill/ so they survive cache refreshes
+    merged.to_parquet(INDEX_BACKFILL_DIR / f"{_safe_slug(nse_name)}.parquet")
     return len(merged), merged.index.min().strftime("%Y-%m-%d"), merged.index.max().strftime("%Y-%m-%d")
 
 
