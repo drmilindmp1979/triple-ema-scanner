@@ -620,6 +620,7 @@ def render_etf_rotation_tab() -> None:
                 default_target=(pos_lvls or {}).get("arm_px"),
                 default_sl=(pos_lvls or {}).get("sl_px"),
                 tv_symbol=_etf_tv_sym,
+                plot_df=chart_df.tail(lb_bars),
             )
             fig = _build_etf_3panel_chart(chart_title, chart_df, selected_ema=int(sel_ema), zone_pct=ZONE_PCT, pos_levels=pos_lvls, lookback_bars=lb_bars)
             apply_chart_overlays(fig, chart_df.tail(lb_bars), _etf_tools, row=1, col=1)

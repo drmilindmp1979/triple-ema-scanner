@@ -1728,6 +1728,7 @@ with tab_scan:
                         default_target=(hd_levels or {}).get("step1_px"),
                         default_sl=(hd_levels or {}).get("sl_px"),
                         tv_symbol=_dd_tv_sym,
+                        plot_df=wdf.tail(260),
                     )
                     fig = _build_deep_dive_chart(dd_identifier, wdf, focus_ema, completed_eps, zone_pct, habit_d_levels=hd_levels)
                     apply_chart_overlays(fig, wdf.tail(260), _dd_tools, row=1, col=1)
