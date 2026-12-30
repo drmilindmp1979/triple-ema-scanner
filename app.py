@@ -724,7 +724,11 @@ def _render_alerts_table(
                 int(chosen_row["ema_period"]),
                 universe_name=str(chosen_row.get("source_universe") or st.session_state.get("scan_universe_select") or ""),
             )
-            st.toast(f"Selected {chosen_row['symbol']} ({chosen_row['ema_hit']}) — open Deep-Dive to view chart.")
+            if asset_type == "STOCK":
+                st.session_state["_stk_pending_subtab"] = "EMA · Volume · RSI Chart"
+                st.rerun()
+            else:
+                st.toast(f"Selected {chosen_row['symbol']} ({chosen_row['ema_hit']}) — open Deep-Dive to view chart.")
 
         for idx, item in enumerate(filtered.to_dict("records"), start=1):
             _entry_px = float(item["close"])
@@ -789,7 +793,11 @@ def _render_alerts_table(
                                 int(item["ema_period"]),
                                 universe_name=str(item.get("source_universe") or st.session_state.get("scan_universe_select") or ""),
                             )
-                            st.toast(f"Loaded {item['symbol']} — open Deep-Dive tab.")
+                            if asset_type == "STOCK":
+                                st.session_state["_stk_pending_subtab"] = "EMA · Volume · RSI Chart"
+                                st.rerun()
+                            else:
+                                st.toast(f"Loaded {item['symbol']} — open Deep-Dive tab.")
                     with b2:
                         if st.button("Track Buy", key=f"{key_prefix}_track_{item['symbol']}", type="primary", icon=":material/add_task:", width="stretch"):
                             _track_trade_dialog(
@@ -1008,7 +1016,11 @@ def _render_alerts_table(
             int(chosen_row["ema_period"]),
             universe_name=str(chosen_row.get("source_universe") or st.session_state.get("scan_universe_select") or ""),
         )
-        st.toast(f"Selected {chosen_row['symbol']} ({chosen_row['ema_hit']}) — open the Deep-Dive tab to see the chart.")
+        if asset_type == "STOCK":
+            st.session_state["_stk_pending_subtab"] = "EMA · Volume · RSI Chart"
+            st.rerun()
+        else:
+            st.toast(f"Selected {chosen_row['symbol']} ({chosen_row['ema_hit']}) — open the Deep-Dive tab to see the chart.")
 
     # Export
     drop_cols = ["last_3_episodes", "last_5_episodes", "all_episodes", "simple_history_bullets", "eligible_emas", "score_breakdown", "guard_badges"]

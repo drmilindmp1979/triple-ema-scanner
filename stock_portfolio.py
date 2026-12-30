@@ -400,8 +400,12 @@ def compute_stock_portfolio_metrics(
     post_terminal = max(0.0, total_pool - tax_debt - est_unr_tax)
     xirr_post = calc_xirr(cfs_pre + [(pd.Timestamp(today_dt), post_terminal)]) if has_cashflows else 0.0
 
-    # Sample charge on 1 idle ETF round-trip for transparent user note
-    idle_sample_buy = calc_etf_side_charges(max(next_lot_inr, 10000.0), "BUY", is_equity_etf=True, **ck)["total"]
+    # Sample charge on 1 idle ETF buy (compatible even with older cached etf_rotation signatures)
+    try:
+        idle_sample_buy = calc_etf_side_charges(max(next_lot_inr, 10000.0), "BUY", is_equity_etf=True, **ck)["total"]
+    except TypeError:
+        _ck_compat = {k: v for k, v in ck.items() if k != "brokerage_is_lower_of"}
+        idle_sample_buy = calc_etf_side_charges(max(next_lot_inr, 10000.0), "BUY", is_equity_etf=True, **_ck_compat)["total"]
 
     return {
         "playbook_key": pk,
