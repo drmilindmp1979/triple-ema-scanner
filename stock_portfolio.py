@@ -24,7 +24,12 @@ from typing import Any
 import pandas as pd
 
 from cloud_sync import is_github_sync_enabled, push_json_to_github
-from config import DATA_DIR, get_strategy_profile_by_key
+from config import DATA_DIR, STRATEGY_PROFILES
+
+
+def _profile_by_key(playbook_key: str | None = None) -> dict[str, object]:
+    pk = (playbook_key or "LARGE_NEXT50").upper().strip()
+    return dict(STRATEGY_PROFILES.get(pk, STRATEGY_PROFILES["LARGE_NEXT50"]))
 from etf_rotation import EtfTaxLedger, calc_etf_side_charges, calc_xirr, fy_label
 
 STOCK_PORTFOLIO_FILES: dict[str, Path] = {
@@ -91,7 +96,7 @@ def calc_stock_side_charges(
 
 
 def default_stock_portfolio(playbook_key: str) -> dict[str, Any]:
-    prof = get_strategy_profile_by_key(playbook_key)
+    prof = _profile_by_key(playbook_key)
     return {
         "playbook_key": str(prof["key"]),
         "settings": {
@@ -231,7 +236,7 @@ def compute_stock_portfolio_metrics(
 ) -> dict[str, Any]:
     """Compute live MTM Pool/N, exact Dhan stock charges (0.1% STT both sides), FY tax & XIRR."""
     today_dt = as_of_date or date.today()
-    prof = get_strategy_profile_by_key(playbook_key)
+    prof = _profile_by_key(playbook_key)
     settings = data.get("settings") or {}
     divisor = max(1, int(settings.get("pool_divisor", prof["pool_divisor"])))
     idle_etf = str(settings.get("idle_etf", prof["idle_vehicle"]))

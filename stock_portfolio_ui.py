@@ -11,7 +11,12 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from config import get_strategy_profile_by_key
+from config import STRATEGY_PROFILES
+
+
+def _profile_by_key(playbook_key: str | None = None) -> dict[str, object]:
+    pk = (playbook_key or "LARGE_NEXT50").upper().strip()
+    return dict(STRATEGY_PROFILES.get(pk, STRATEGY_PROFILES["LARGE_NEXT50"]))
 from etf_rotation import fy_label
 from stock_portfolio import (
     STOCK_BROKER_PRESETS,
@@ -33,7 +38,7 @@ def render_stock_portfolio_subtab(
     show_kpi_strip: bool = False,
 ) -> dict[str, Any]:
     """Render the complete Dhan Personal Portfolio, XIRR, Tax & Brokerage sub-tab and return computed metrics."""
-    prof = get_strategy_profile_by_key(playbook_key)
+    prof = _profile_by_key(playbook_key)
     pk = str(prof["key"])
     pf = load_stock_portfolio(pk)
     settings = pf["settings"]
