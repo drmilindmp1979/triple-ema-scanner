@@ -30,7 +30,7 @@ from config import DATA_DIR, STRATEGY_PROFILES
 def _profile_by_key(playbook_key: str | None = None) -> dict[str, object]:
     pk = (playbook_key or "LARGE_NEXT50").upper().strip()
     return dict(STRATEGY_PROFILES.get(pk, STRATEGY_PROFILES["LARGE_NEXT50"]))
-from etf_rotation import EtfTaxLedger, calc_etf_side_charges, calc_xirr, fy_label
+from etf_rotation import EtfTaxLedger, calc_xirr, fy_label
 
 STOCK_PORTFOLIO_FILES: dict[str, Path] = {
     "LARGE_NEXT50": DATA_DIR / "stock_portfolio_large_next50.json",
@@ -400,12 +400,16 @@ def compute_stock_portfolio_metrics(
     post_terminal = max(0.0, total_pool - tax_debt - est_unr_tax)
     xirr_post = calc_xirr(cfs_pre + [(pd.Timestamp(today_dt), post_terminal)]) if has_cashflows else 0.0
 
-    # Sample charge on 1 idle ETF buy (compatible even with older cached etf_rotation signatures)
-    try:
-        idle_sample_buy = calc_etf_side_charges(max(next_lot_inr, 10000.0), "BUY", is_equity_etf=True, **ck)["total"]
-    except TypeError:
-        _ck_compat = {k: v for k, v in ck.items() if k != "brokerage_is_lower_of"}
-        idle_sample_buy = calc_etf_side_charges(max(next_lot_inr, 10000.0), "BUY", is_equity_etf=True, **_ck_compat)["total"]
+    # Sample charge on 1 idle ETF buy (self-contained: 0% STT on buy, 0.015% stamp, NSE tx, SEBI+IPFT, 18% GST)
+    _iv = max(next_lot_inr, 10000.0)
+    _ib_flat = max(0.0, float(ck["brokerage_flat"]))
+    _ib_pct = _iv * (max(0.0, float(ck["brokerage_pct"])) / 100.0)
+    _ib = min(_ib_flat, _ib_pct) if (ck["brokerage_is_lower_of"] and _ib_flat > 0.0 and _ib_pct > 0.0) else (_ib_flat + _ib_pct)
+    _i_stamp = 0.00015 * _iv
+    _i_exch = 0.0000297 * _iv
+    _i_sebi = 0.000002 * _iv
+    _i_gst = 0.18 * (_ib + _i_exch + _i_sebi)
+    idle_sample_buy = round(_ib + _i_stamp + _i_exch + _i_sebi + _i_gst, 2)
 
     return {
         "playbook_key": pk,
