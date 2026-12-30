@@ -299,9 +299,10 @@ def _build_deep_dive_chart(
     episodes: list[dict[str, Any]],
     zone_pct: float,
     habit_d_levels: dict[str, Any] | None = None,
+    lookback_bars: int = 260,
 ) -> go.Figure:
     """Create 3-row interactive Plotly chart: Price+EMAs+±2% Band+Touch Pins, 14W RSI, Volume/RVOL."""
-    plot_df = weekly_df.tail(260).copy()  # Up to ~5 years for crisp interactive zoom
+    plot_df = weekly_df.tail(lookback_bars).copy()
     dates = plot_df.index
 
     fig = make_subplots(
@@ -1546,7 +1547,7 @@ with tab_scan:
 
     # SUB-TAB 2: EMA · VOLUME · RSI CHART (DEEP-DIVE)
     elif _stk_subtab == "EMA · Volume · RSI Chart":
-        c_type, c_sym, c_ema, c_go = st.columns([1.2, 2.3, 1.0, 1.0], vertical_alignment="bottom")
+        c_type, c_sym, c_ema, c_lb, c_go = st.columns([1.15, 2.2, 0.9, 0.85, 0.95], vertical_alignment="bottom")
         with c_type:
             dd_type = st.segmented_control(
                 "Asset Type",
@@ -1597,6 +1598,9 @@ with tab_scan:
             def_ema_dd = st.session_state.get("selected_deep_dive_ema", 50)
             dd_ema_idx = ema_opts_dd.index(def_ema_dd) if def_ema_dd in ema_opts_dd else 0
             dd_ema = st.selectbox("Focus EMA Band", options=ema_opts_dd, index=dd_ema_idx, key="dd_ema_select")
+        with c_lb:
+            dd_lb_lbl = st.selectbox("History", options=["3Y", "5Y", "10Y", "Max"], index=1, key="dd_chart_lb_sel")
+            dd_lb_bars = {"3Y": 156, "5Y": 260, "10Y": 520, "Max": 2000}[dd_lb_lbl]
         with c_go:
             load_dd = st.button("Analyze", type="primary", icon=":material/search:", width="stretch")
 
@@ -1721,6 +1725,7 @@ with tab_scan:
                         }
 
                     _dd_tv_sym = f"NSE:{dd_identifier}" if (dd_type or "STOCK") == "STOCK" else f"NSE:{dd_identifier.replace(' ', '')}"
+                    _dd_plot_df = wdf.tail(dd_lb_bars)
                     _dd_tools = render_chart_tools_bar(
                         f"dd_{dd_identifier}",
                         last_close=float(last_row["Close"]),
@@ -1728,10 +1733,10 @@ with tab_scan:
                         default_target=(hd_levels or {}).get("step1_px"),
                         default_sl=(hd_levels or {}).get("sl_px"),
                         tv_symbol=_dd_tv_sym,
-                        plot_df=wdf.tail(260),
+                        plot_df=_dd_plot_df,
                     )
-                    fig = _build_deep_dive_chart(dd_identifier, wdf, focus_ema, completed_eps, zone_pct, habit_d_levels=hd_levels)
-                    apply_chart_overlays(fig, wdf.tail(260), _dd_tools, row=1, col=1)
+                    fig = _build_deep_dive_chart(dd_identifier, wdf, focus_ema, completed_eps, zone_pct, habit_d_levels=hd_levels, lookback_bars=dd_lb_bars)
+                    apply_chart_overlays(fig, _dd_plot_df, _dd_tools, row=1, col=1)
                     st.plotly_chart(fig, width="stretch", config=PLOTLY_PRO_CONFIG)
 
                     # Conclusion 1 Table

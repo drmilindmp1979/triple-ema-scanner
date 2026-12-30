@@ -566,8 +566,8 @@ def render_etf_rotation_tab() -> None:
         with c_ch3:
             sel_ema = st.selectbox("Highlight EMA", options=[50, 100, 200], index=1, key="etf_chart_ema_sel")
         with c_ch4:
-            lb_yrs = st.selectbox("History", options=["3Y", "5Y", "Max"], index=1, key="etf_chart_lb_sel")
-        lb_bars = 156 if lb_yrs == "3Y" else (260 if lb_yrs == "5Y" else 1000)
+            lb_yrs = st.selectbox("History", options=["3Y", "5Y", "10Y", "Max"], index=1, key="etf_chart_lb_sel")
+        lb_bars = {"3Y": 156, "5Y": 260, "10Y": 520, "Max": 2000}[lb_yrs]
 
         chart_df = pd.DataFrame()
         chart_title = sel_idx
