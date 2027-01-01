@@ -1,9 +1,7 @@
 name: Friday 3:10 PM IST Sniper Telegram Alert
 
 on:
-  schedule:
-    # 09:40 UTC (3:10 PM IST) Thu & Fri; --holiday-aware runs only on Friday or on Thursday when Friday is an NSE holiday
-    - cron: '40 9 * * 4,5'
+  # Triggered at exact 15:08 IST Thu & Fri via cron-job.org (workflow_dispatch with holiday_aware=true)
   workflow_dispatch:
     inputs:
       include_atr_near:
