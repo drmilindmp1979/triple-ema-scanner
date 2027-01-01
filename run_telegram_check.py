@@ -52,6 +52,7 @@ from trade_tracker import (
     load_portfolio_budget,
     load_trade_weekly_df,
     load_trades,
+    validate_trade_record,
 )
 
 
@@ -64,6 +65,7 @@ def _scan_playbook_sleeve(
     include_atr_near: bool = False,
     force_refresh: bool = False,
     send_empty: bool = True,
+    watch_only_mode: bool = False,
 ) -> None:
     prof = get_strategy_profile(universe_name)
     pb_key = str(prof["key"])
@@ -115,7 +117,8 @@ def _scan_playbook_sleeve(
         print(f"[{universe_name}] 0 Sniper setups today — idle cash stays in {idle_sym}.")
         return
 
-    lbl = f"{universe_name} ({prof['label']} · Pool ÷ {slot_summary['pool_divisor']})"
+    prefix = "👀 WATCH ONLY · " if watch_only_mode else ""
+    lbl = f"{prefix}{universe_name} ({prof['label']} · Pool ÷ {slot_summary['pool_divisor']})"
     if settings.get("telegram_bot_token") and settings.get("telegram_chat_id"):
         ok, msg = send_telegram_alerts(
             lbl,
@@ -155,14 +158,29 @@ def main() -> None:
     parser.add_argument("--always-send-trades", action="store_true", help="Send Habit D open trade status even if no trigger today.")
     parser.add_argument("--skip-empty", action="store_true", help="Do not send a message when 0 Snipers match.")
     parser.add_argument("--holiday-aware", action="store_true", help="Run only on the week's effective NSE closing day (Thursday if Friday is a holiday).")
+    parser.add_argument("--daily-watch", action="store_true", help="Mon–Fri mode: skip weekends/NSE holidays; tag non-close days as WATCH ONLY (DO NOT BUY).")
     parser.add_argument("--skip-etf-rotation", action="store_true", help="Skip ETF Rotation (All-32 · Pool ÷ 4 · Ride 50W) Telegram check.")
     args = parser.parse_args()
 
+    watch_only_mode = False
+    eff_close_note = ""
     if args.holiday_aware:
         ok_day, day_msg = should_run_scheduled_check()
         print(day_msg)
         if not ok_day:
             return
+    elif args.daily_watch:
+        now_d = datetime.now(IST).date()
+        hols = fetch_nse_trading_holidays(force_refresh=False)
+        if now_d.weekday() > 4:
+            print(f"Skipping daily-watch run on {now_d}: weekend market closed.")
+            return
+        if now_d in hols:
+            print(f"Skipping daily-watch run on {now_d}: NSE holiday ({hols[now_d]}).")
+            return
+        ok_close, close_msg = should_run_scheduled_check()
+        watch_only_mode = not ok_close
+        eff_close_note = close_msg
 
     if is_github_sync_enabled():
         ok_gh, msg_gh = sync_all_from_github()
@@ -174,6 +192,7 @@ def main() -> None:
     if not has_tg and not has_em:
         raise SystemExit("Please save Telegram Bot Token + Chat ID or Email SMTP credentials in Tab 5 (Settings) first.")
 
+    fetch_nse_trading_holidays(force_refresh=False)
     hol_fb, hol_msg = get_holiday_source_status()
     if hol_fb:
         print(f"[HOLIDAY WARNING] {hol_msg}")
@@ -202,6 +221,21 @@ def main() -> None:
     if args.universe in ("BOTH", "MIDCAP_150"):
         universes.append("NIFTY MIDCAP 150")
 
+    if args.daily_watch and has_tg:
+        if watch_only_mode:
+            week_fri = datetime.now(IST).date() + timedelta(days=(4 - datetime.now(IST).date().weekday()))
+            eff_d, _ = effective_week_close_date(week_fri, fetch_nse_trading_holidays(force_refresh=False))
+            send_telegram_text(
+                f"👀 MID-WEEK WATCH ONLY — DO NOT BUY/SELL\n"
+                f"Today is a radar preview only. Wait for final weekly close on {eff_d.strftime('%a, %d %b %Y')} (3:10 PM IST) before placing any order.",
+                settings,
+            )
+        else:
+            send_telegram_text(
+                f"🎯 ACTION DAY — FINAL WEEKLY CLOSE\n{eff_close_note or 'Place confirmed orders based on today’s closing tickets.'}",
+                settings,
+            )
+
     for uni in universes:
         _scan_playbook_sleeve(
             uni,
@@ -211,16 +245,32 @@ def main() -> None:
             include_atr_near=args.include_atr_near,
             force_refresh=args.force_refresh,
             send_empty=not args.skip_empty,
+            watch_only_mode=watch_only_mode,
         )
 
     if open_trades:
-        evals = [evaluate_habit_d_trade(t, load_trade_weekly_df(t["symbol"], t.get("asset_type", "STOCK"))) for t in open_trades]
-        actionable = [e for e in evals if any(k in e["action_status"] for k in ("BOOK 50%", "EXIT", "WATCH FRIDAY", "STALE DATA"))]
+        valid_open_trades: list[dict] = []
+        invalid_notes: list[str] = []
+        for t in open_trades:
+            ok_t, reason_t = validate_trade_record(t)
+            if ok_t:
+                valid_open_trades.append(t)
+            else:
+                sym_t = t.get("symbol", "UNKNOWN") if isinstance(t, dict) else "UNKNOWN"
+                invalid_notes.append(f"{sym_t}: {reason_t}")
+        if invalid_notes:
+            inv_msg = f"⚠️ INVALID TRADE(S) SKIPPED ({len(invalid_notes)}): " + "; ".join(invalid_notes[:5])
+            print(inv_msg)
+            if has_tg:
+                send_telegram_text(inv_msg, settings)
+
+        evals = [evaluate_habit_d_trade(t, load_trade_weekly_df(t["symbol"], t.get("asset_type", "STOCK"))) for t in valid_open_trades]
+        actionable = [e for e in evals if any(k in e["action_status"] for k in ("BOOK 50%", "EXIT", "WATCH FRIDAY", "STALE DATA", "INVALID TRADE"))]
         to_send = evals if (args.always_send_trades or actionable) else []
         if to_send and has_tg:
             ok, msg = send_habit_d_telegram_alerts(to_send, settings)
             print(f"[HABIT D TG] {ok}: {msg}")
-        else:
+        elif valid_open_trades:
             print(f"[HABIT D] {len(evals)} open trade(s) checked — no Step-1 Book or SL trigger today.")
     else:
         print("[HABIT D] No open trades logged in data/my_trades.json.")

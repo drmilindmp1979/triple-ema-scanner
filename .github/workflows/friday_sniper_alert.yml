@@ -43,8 +43,10 @@ jobs:
           GITHUB_SYNC_TOKEN: ${{ secrets.SYNC_PAT }}
           GITHUB_SYNC_REPO: drmilindmp1979/triple-ema-data
         run: |
-          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.holiday_aware }}" = "true" ]; then
+          if [ "${{ github.event.inputs.holiday_aware }}" = "true" ]; then
             python run_telegram_check.py --force-refresh --holiday-aware
+          elif [ "${{ github.event.inputs.holiday_aware }}" = "daily" ]; then
+            python run_telegram_check.py --force-refresh --daily-watch
           else
             python run_telegram_check.py --force-refresh
           fi
